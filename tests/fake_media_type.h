@@ -37,6 +37,7 @@ public:
     }
 
     void SetSubFormat(const GUID& subformat) { ext_.SubFormat = subformat; }
+    void SetChannelMask(DWORD mask) { ext_.dwChannelMask = mask; }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (ppv == nullptr) return E_POINTER;

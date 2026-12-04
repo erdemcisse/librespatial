@@ -16,7 +16,7 @@ Two families of measurement, kept strictly separate:
 | # | Property | Gate | How it is measured |
 |---|---|---|---|
 | O1 | Bypass null | bit-exact vs input buffer | feed noise, compare float bits; if any unavoidable rounding exists, ≤ −120 dBFS and ≤ 1 LSB |
-| O2 | Added latency | ≤ 128 frames @48 kHz (2.67 ms) | impulse position before/after; windowed cross-correlation for the general case |
+| O2 | Added latency | ≤ 192 frames @48 kHz (4.0 ms); was 128, see note | impulse position before/after; windowed cross-correlation for the general case |
 | O3 | Convolution correctness | ≤ −100 dBFS relative error | partitioned engine vs a **separately written** naive direct sum; M0 measures −132 dBFS |
 | O4 | Filter response | ≤ 0.25 dB (Q ≤ 4), ≤ 0.5 dB (Q ≥ 8) | response from the time-domain impulse response vs the analytic target |
 | O5 | Interaural symmetry | \|ILD\| ≤ 0.5 dB, \|ITD\| ≤ 1 sample | mirrored azimuth pair (+θ, −θ): swap channels, compare |
@@ -25,6 +25,13 @@ Two families of measurement, kept strictly separate:
 | O8 | Directional signature | ≥ 6 dB rear notch at 4 kHz band average | 12 directions, energy averages front vs rear hemisphere |
 | O9 | Level discipline | true peak ≤ 0 dBTP, limiter pump ≤ 0.5 dB | 4× oversampled true peak; gain-reduction envelope statistics |
 | O10 | CPU | ≤ 3 % of one core | `QueryProcessCycleTime` over 60 s on a pinned core, 48 kHz stereo; M0 stands at ~114 ns/frame (0.55 % of a 3 GHz core) |
+
+O2 note (owner decision D10, 2026-12-04): relaxed from 128 to 192 frames. The audio engine
+hands over a varying number of frames per call (about 480, sometimes 1 to 2048), and the chain
+renders fixed 128-frame blocks, so a fixed delay that works for every call size is one full
+block (128 frames), in front of the limiter's 64-frame look-ahead. 128 frames was reachable by
+shrinking the chain block to 64; the owner chose the larger budget over that rework. This is a
+design choice, not a target the implementation failed to meet.
 
 ### Reference independence (the anti-circularity rule)
 

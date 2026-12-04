@@ -16,20 +16,60 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <string>
 
 #include <mmreg.h>
 
 #include "apo_format.h"
 #include "apo_log.h"
+#include "os/oshr.h"
+#include "os/procedural.h"
 
 namespace librespatial {
 namespace {
 
 constexpr UINT32 kMaxChannels = 8;
 constexpr UINT32 kFramesPerBlock = 128;
-constexpr HNSTIME kLimiterLatency = 13333;  // 64 frames @ 48 kHz in 100 ns units
 constexpr auto kConfigPollInterval = std::chrono::milliseconds(500);
 constexpr std::size_t kMaxConfigBytes = 64 * 1024;
+
+// The channel mask a float format carries. Plain IEEE float has none; the extensible header
+// does, and for 7.1 the mask is what tells the chain which speakers exist.
+std::uint32_t ChannelMaskOf(const WAVEFORMATEX* wfx) {
+    if (wfx == nullptr) return 0;
+    if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
+        return reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx)->dwChannelMask;
+    }
+    return 0;
+}
+
+// read_oshr takes UTF-8; the ProgramData root is wide.
+std::string NarrowPath(const std::wstring& path) {
+    if (path.empty()) return std::string();
+    const int size = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return std::string();
+    std::string out(static_cast<std::size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), out.data(), size,
+                        nullptr, nullptr);
+    return out;
+}
+
+// The set the APO looks for before it falls back to the built-in one:
+// %ProgramData%\LibreSpatial\hrtf\procedural-<rate>.oshr (docs/ARCHITECTURE.md section 4).
+std::wstring HrtfPathFor(std::uint32_t rate) {
+    const std::wstring root = detail::ProgramDataRoot();
+    if (root.empty()) return std::wstring();
+    return root + L"\\hrtf\\procedural-" + std::to_wstring(rate) + L".oshr";
+}
+
+// Frames at a sample rate in the engine's 100 ns units, rounded to nearest. The stage's delay
+// is a frame count, so the time it reports has to follow the negotiated rate.
+HNSTIME FramesToHns(std::size_t frames, std::uint32_t rate) {
+    if (rate == 0) return 0;
+    const unsigned long long ticks = static_cast<unsigned long long>(frames) * 10'000'000ull;
+    return static_cast<HNSTIME>((ticks + rate / 2) / rate);
+}
 
 std::wstring GuidText(REFIID riid) {
     wchar_t text[64] = {};
@@ -164,6 +204,9 @@ STDMETHODIMP ChainApo::Reset() {
     if (session_) {
         session_->convolver.reset();
         session_->eq.reset();
+        session_->chain.reset();
+        session_->reblocker.reset();
+        session_->stage_running = false;
     }
     if (child_.apo != nullptr) child_.apo->Reset();
     return S_OK;
@@ -171,11 +214,16 @@ STDMETHODIMP ChainApo::Reset() {
 
 STDMETHODIMP ChainApo::GetLatency(HNSTIME* time) {
     if (time == nullptr) return E_POINTER;
-    // Our own contribution is the limiter look-ahead only: overlap-save convolution inside the
-    // block adds no latency, and harness/null_harness.cpp verifies that claim (latency index
-    // 165 with ON_LATENCY_INDEX 0). The child's latency is added on top, but only while it is
-    // actually locked: before that the previous effect is not part of the running chain.
-    *time = kLimiterLatency + (child_locked_ ? child_latency_.load(std::memory_order_relaxed) : 0);
+    // Our own contribution is the re-blocking adapter's one block (128 frames) plus the
+    // limiter's look-ahead (64): 192 frames, 4.0 ms at 48 kHz (owner decision D10). A stage
+    // that fell back to identity, and a bypassed stage, contribute nothing. The child's
+    // latency is added on top, but only while it is actually locked: before that the previous
+    // effect is not part of the running chain.
+    HNSTIME total = child_locked_ ? child_latency_.load(std::memory_order_relaxed) : 0;
+    if (!bypass_requested_.load(std::memory_order_relaxed)) {
+        total += stage_latency_.load(std::memory_order_relaxed);
+    }
+    *time = total;
     return S_OK;
 }
 
@@ -383,6 +431,10 @@ STDMETHODIMP ChainApo::LockForProcess(UINT32 input_count, APO_CONNECTION_DESCRIP
     next->eq_enabled = false;
     next->bypass = true;
 
+    // Filled inside the try, logged after the swap so a failure is explained once, from this
+    // non-RT path only.
+    std::string stage_error;
+
     try {
         for (UINT32 ch = 0; ch < next->channels_out; ++ch) {
             next->planar_in[ch].assign(kFramesPerBlock, 0.0f);
@@ -404,13 +456,15 @@ STDMETHODIMP ChainApo::LockForProcess(UINT32 input_count, APO_CONNECTION_DESCRIP
         next->child_in_buffer.assign(child_frames * next->channels_in, 0.0f);
         next->child_out_buffer.assign(child_frames * next->channels_in, 0.0f);
 
-        // M1 keeps the processor bypassed until the .oshr runtime lands in M2. prepare() is
-        // called with a zero IR to prove the sizing path works on this machine's formats.
-        const std::uint32_t in_ch = next->channels_in;
-        const std::uint32_t out_ch = (in_ch >= 2) ? 2u : 1u;
-        if (!next->convolver.prepare(out_ch, out_ch, 1, nullptr, kFramesPerBlock)) {
-            next->bypass = true;
-        }
+        // WP13: prepare the M2 chain for the negotiated format. A refusal is not an error the
+        // engine sees: the ladder falls back to the identity stage, the stream keeps flowing and
+        // the reason is written once below (rungs 1 and 3 of docs/ARCHITECTURE.md section 3).
+        next->sample_rate = in_wfx->nSamplesPerSec;
+        next->channel_mask = ChannelMaskOf(in_wfx);
+        next->capacity_frames = static_cast<std::uint32_t>(next->child_in_buffer.size() /
+                                                           next->channels_in);
+        next->stage_active = PrepareStage(*next, &stage_error);
+        next->bypass = !next->stage_active;
     } catch (...) {
         // Allocation failure: refuse the format instead of half-configuring a session.
         return E_OUTOFMEMORY;
@@ -422,7 +476,23 @@ STDMETHODIMP ChainApo::LockForProcess(UINT32 input_count, APO_CONNECTION_DESCRIP
         detail::LogLine(L"child chain inactive: streaming with local stage only");
     }
 
+    if (!stage_error.empty()) {
+        detail::LogLine(L"stage inactive: %hs", stage_error.c_str());
+    } else {
+        detail::LogLine(L"stage active: %u ch %u Hz mask 0x%x capacity %u set %hs",
+                        next->channels_in, next->sample_rate, next->channel_mask,
+                        next->capacity_frames, next->hrir_set.c_str());
+    }
+
+    // Read the session before the swap: on the first lock `next` ends up holding the previous
+    // (null) session, so `next->anything` afterwards is a null dereference.
+    const HNSTIME stage_latency =
+        next->stage_active
+            ? FramesToHns(next->reblocker.added_latency_frames() + next->chain.latency_frames(),
+                          next->sample_rate)
+            : 0;
     session_.swap(next);
+    stage_latency_.store(stage_latency, std::memory_order_relaxed);
     locked_ = true;
     StartWatcher();
     return S_OK;
@@ -435,6 +505,8 @@ STDMETHODIMP ChainApo::UnlockForProcess() {
     StopWatcher();
     ReleaseChildChain();
     session_.reset();
+    // Back to the nominal value the registration advertises, as before the first lock.
+    stage_latency_.store(kStageLatency, std::memory_order_relaxed);
     return S_OK;
 }
 
@@ -469,13 +541,24 @@ void STDMETHODCALLTYPE ChainApo::APOProcess(UINT32 input_count, APO_CONNECTION_P
     // us distinct buffers.
     if (dst != src) std::memmove(dst, src, samples * sizeof(float));
 
-    // Local stage first, the previous effect after it: bypassing our processing keeps the user's own
-    // effect intact instead of silently removing it. A block larger than the local stage was
-    // sized for passes through it bit-exact, but the child still runs: the engine's normal
-    // 10 ms period is larger than kFramesPerBlock, so skipping the child there would drop the
-    // displaced effect on every real block.
-    if (frames <= s->frames_per_block && !bypass_requested_.load(std::memory_order_relaxed)) {
-        ApplyLocalStage(*s, dst, frames);
+    // Local stage first, the previous effect after it: bypassing our processing keeps the user's
+    // own effect intact instead of silently removing it. The stage takes any block size now -
+    // the re-blocker turns the engine's period into the chain's 128 frames - so the old
+    // block-size condition is gone; the capacity sized at lock time is the only bound.
+    if (s->stage_active) {
+        const bool bypassed = bypass_requested_.load(std::memory_order_relaxed);
+        if (bypassed || frames > s->capacity_frames) {
+            if (s->stage_running) {
+                // Leaving the stream: drop what the chain and the adapter were holding, so a
+                // later resume starts from silence instead of replaying a stale block (R4).
+                s->stage_running = false;
+                s->chain.reset();
+                s->reblocker.reset();
+            }
+        } else {
+            s->stage_running = true;
+            ApplyLocalStage(*s, dst, frames);
+        }
     }
 
     if (child_rt_ != nullptr && child_locked_ && samples <= s->child_in_buffer.size() &&
@@ -570,12 +653,63 @@ void ChainApo::PollConfig() {
 }
 
 void ChainApo::ApplyLocalStage(Rtsession& session, float* buffer, UINT32 frames) noexcept {
-    // M2 lands here: deinterleave into session.planar_in, layout detection, upmix, the HRIR
-    // matrix, EQ and the limiter, then interleave back into buffer. Until then the stage is
-    // identity, which is why the bypass toggle is audibly neutral in M1 but already wired.
-    (void)session;
-    (void)buffer;
-    (void)frames;
+    // Interleaved in, the chain's 128-frame planar blocks in the middle, interleaved out, one
+    // block of fixed delay. Nothing here allocates, locks, logs or throws.
+    session.reblocker.process(buffer, frames, &ChainApo::RunStageBlock, &session);
+}
+
+void ChainApo::RunStageBlock(void* context, const float* const* in, float* const* out) noexcept {
+    static_cast<Rtsession*>(context)->chain.process(in, out);
+}
+
+bool ChainApo::PrepareStage(Rtsession& session, std::string* why) {
+    if (why != nullptr) why->clear();
+    if (session.channels_in == 0 || session.sample_rate == 0 || session.capacity_frames == 0) {
+        if (why != nullptr) *why = "no format to prepare";
+        return false;
+    }
+
+    // Rung 1: a missing, unreadable or wrong-rate set is not a failure, it is the built-in
+    // procedural set at the stream's rate. Nothing is resampled here: the stage is prepared for
+    // the rate the engine negotiated.
+    os::OshrSet set;
+    std::string set_error;
+    bool loaded = false;
+    const std::string path = NarrowPath(HrtfPathFor(session.sample_rate));
+    if (path.empty()) {
+        set_error = "no ProgramData path";
+    } else if (os::read_oshr(path, &set, &set_error)) {
+        loaded = set.sample_rate == session.sample_rate;
+        if (!loaded) set_error = "file rate " + std::to_string(set.sample_rate);
+    }
+
+    os::ChainConfig cfg;
+    cfg.sample_rate = session.sample_rate;
+    cfg.channels = session.channels_in;
+    cfg.channel_mask = session.channel_mask;
+    cfg.block = os::kBlockFrames;
+
+    if (!loaded) {
+        set = os::make_procedural_set(session.sample_rate);
+        session.hrir_set = "built-in (" + (set_error.empty() ? std::string("no file") : set_error) + ")";
+    } else {
+        session.hrir_set = "file";
+    }
+
+    std::string chain_error;
+    if (!session.chain.prepare(cfg, set, &chain_error)) {
+        // The chain refuses this format - 4 and 6 channels are the counts M2 does not render.
+        // The stream keeps the identity stage; the reason is the one line logged above.
+        if (why != nullptr) *why = chain_error.empty() ? "chain prepare failed" : chain_error;
+        return false;
+    }
+    if (!session.reblocker.prepare(session.channels_in, session.capacity_frames)) {
+        if (why != nullptr) *why = "re-blocker could not be sized";
+        session.chain.set_bypass(true);
+        return false;
+    }
+    session.chain.set_bypass(false);
+    return true;
 }
 
 void ChainApo::FailOver() noexcept {

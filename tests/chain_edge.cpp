@@ -51,12 +51,15 @@ std::wstring Widen(const char* text) {
     return out;
 }
 
+using SetBypassFn = int(__cdecl*)(void*, int);
+
 struct Host {
     HMODULE module = nullptr;
     IClassFactory* factory = nullptr;
     IAudioProcessingObject* apo = nullptr;
     IAudioProcessingObjectConfiguration* config = nullptr;
     IAudioProcessingObjectRT* rt = nullptr;
+    SetBypassFn set_bypass = nullptr;
 
     ~Host() {
         if (rt != nullptr) rt->Release();
@@ -103,7 +106,26 @@ struct Host {
             std::printf("FAIL RT interface\n");
             return false;
         }
+        // Test build only: the tray's bypass switch, reachable without a config file. The shipped
+        // DLL never exports it.
+        set_bypass = reinterpret_cast<SetBypassFn>(GetProcAddress(module, "OsTestSetBypass"));
+        if (set_bypass == nullptr) {
+            std::printf("FAIL the test DLL exports OsTestSetBypass\n");
+            return false;
+        }
         return true;
+    }
+
+    bool SetBypass(bool on) {
+        if (set_bypass == nullptr) return false;
+        set_bypass(apo, on ? 1 : 0);
+        return true;
+    }
+
+    HNSTIME Latency() {
+        HNSTIME ns = -1;
+        if (apo == nullptr || FAILED(apo->GetLatency(&ns))) return -1;
+        return ns;
     }
 
     bool Initialize() {
@@ -142,6 +164,7 @@ struct ProcessResult {
     bool samples_untouched = false;
     bool samples_copied = false;
     bool samples_halved = false;
+    bool samples_zero = false;
 };
 
 ProcessResult ProcessOnce(IAudioProcessingObjectRT* rt, UINT32 frames) {
@@ -180,10 +203,13 @@ ProcessResult ProcessOnce(IAudioProcessingObjectRT* rt, UINT32 frames) {
     result.samples_untouched = untouched;
     result.samples_copied = copied;
     bool halved = true;
+    bool zero = true;
     for (UINT32 i = 0; i < samples; ++i) {
         if (dst[i] != 0.125f) halved = false;
+        if (dst[i] != 0.0f) zero = false;
     }
     result.samples_halved = halved;
+    result.samples_zero = zero;
     return result;
 }
 
@@ -199,7 +225,7 @@ UINT32 ReadLastRecord(const std::wstring& marker, const char* needle) {
     return static_cast<UINT32>(std::strtoul(text.c_str() + at, nullptr, 10));
 }
 
-bool RunEdge(const std::wstring& apo_path) {
+bool RunEdge(const std::wstring& apo_path, bool engaged) {
     // A session-less call: the engine asked for audio before LockForProcess ever ran. The object
     // still has to report how many frames the output buffer holds; the data stays undefined and
     // the buffer is marked silent.
@@ -222,22 +248,44 @@ bool RunEdge(const std::wstring& apo_path) {
         FakeMediaType in_type(2, 48000, true);
         FakeMediaType out_type(2, 48000, true);
         if (!host.Lock(in_type, out_type)) return false;
+        // The mode pins what the local stage does: bypassed keeps the historic identity checks,
+        // engaged proves the stage now owns the buffer and a short block leaves as its delay.
+        Check(host.SetBypass(!engaged), "no child: the test bypass switch is reachable");
         const ProcessResult result = ProcessOnce(host.rt, kFrames);
         Check(result.frames == kFrames, "no child: output frame count mirrors the input");
         Check(result.flags == kBufferValid, "no child: input flags reach the output");
-        Check(result.samples_copied, "no child: samples pass through unchanged");
+        if (engaged) {
+            Check(host.Latency() == 40000, "no child, engaged: the stage reports its 192 frames");
+            Check(result.samples_zero,
+                  "no child, engaged: a 64-frame block is shorter than the chain block and is "
+                  "silent");
+            Check(host.SetBypass(true), "engaged: the bypass switch toggles");
+            Check(host.Latency() == 0, "engaged then bypassed: the added latency is gone");
+            const ProcessResult bypassed = ProcessOnce(host.rt, kFrames);
+            Check(bypassed.samples_copied, "engaged then bypassed: samples pass through unchanged");
+            Check(host.SetBypass(false), "engaged: the bypass switch toggles back");
+            const ProcessResult resumed = ProcessOnce(host.rt, kFrames);
+            Check(resumed.samples_zero, "resumed: the first block after the toggle is silence (R4)");
+        } else {
+            Check(host.Latency() == 0, "no child, bypassed: no added latency is reported");
+            Check(result.samples_copied, "no child: samples pass through unchanged");
+        }
         host.config->UnlockForProcess();
     }
     return true;
 }
 
-bool RunFlags(const std::wstring& apo_path, const std::wstring& marker) {
+bool RunFlags(const std::wstring& apo_path, const std::wstring& marker, bool engaged) {
     Host host;
     if (!host.Open(apo_path)) return false;
     if (!host.Initialize()) return false;
     FakeMediaType in_type(2, 48000, true);
     FakeMediaType out_type(2, 48000, true);
     if (!host.Lock(in_type, out_type)) return false;
+    Check(host.SetBypass(!engaged), "flags: the test bypass switch is reachable");
+    // The mock child is locked here, so the child's 12345 is on top of our stage when engaged.
+    Check(host.Latency() == (engaged ? 40000 + 12345 : 12345),
+          "flags: the reported latency matches the stage");
 
     // The engine can hand in a stale output flag (a stream that was silent last block), while the
     // input frames are valid. The child must be told about the input, not about that stale output
@@ -250,13 +298,14 @@ bool RunFlags(const std::wstring& apo_path, const std::wstring& marker) {
     return true;
 }
 
-bool RunInplace(const std::wstring& apo_path, const std::wstring& marker) {
+bool RunInplace(const std::wstring& apo_path, const std::wstring& marker, bool engaged) {
     Host host;
     if (!host.Open(apo_path)) return false;
     if (!host.Initialize()) return false;
     FakeMediaType in_type(2, 48000, true);
     FakeMediaType out_type(2, 48000, true);
     if (!host.Lock(in_type, out_type)) return false;
+    Check(host.SetBypass(!engaged), "in-place: the test bypass switch is reachable");
 
     // The mock refuses in-place operation (LIBRESPATIAL_MOCK_INPLACE=0). The chain must not hand
     // it one buffer for both sides: the child would write into the buffer it reads, and a child
@@ -264,7 +313,13 @@ bool RunInplace(const std::wstring& apo_path, const std::wstring& marker) {
     // engine's output (review A15).
     const ProcessResult result = ProcessOnce(host.rt, kFrames);
     Check(result.frames == kFrames, "in-place refusal: output frame count mirrors the input");
-    Check(result.samples_halved, "in-place refusal: the child's result reaches the output");
+    if (engaged) {
+        // Engaged, a 64-frame block is the adapter's delay: silence in, silence out, and the
+        // child still receives it on a buffer of its own.
+        Check(result.samples_zero, "in-place refusal, engaged: the block is the stage's delay");
+    } else {
+        Check(result.samples_halved, "in-place refusal: the child's result reaches the output");
+    }
     Check(ReadLastRecord(marker, "call aliased=") == 0,
           "in-place refusal: the child gets a buffer of its own");
     host.config->UnlockForProcess();
@@ -275,12 +330,16 @@ bool RunInplace(const std::wstring& apo_path, const std::wstring& marker) {
 
 int main(int argc, char** argv) {
     if (argc < 6) {
-        std::printf("usage: os_chain_edge <osapo.dll> <mock.dll> <clsid> <marker> <mode>\n");
+        std::printf(
+            "usage: os_chain_edge <osapo.dll> <mock.dll> <clsid> <marker> <mode> [engaged]\n");
         return 2;
     }
     const std::wstring apo_path = Widen(argv[1]);
     const std::wstring marker_path = Widen(argv[4]);
     const std::string mode = argv[5];
+    // An extra word means "run with the local stage engaged". Without it the stage is bypassed,
+    // which is what the existing identity expectations describe.
+    const bool engaged = argc >= 7 && std::string(argv[6]) == "engaged";
     DeleteFileW(marker_path.c_str());
 
     SetEnvironmentVariableW(L"LIBRESPATIAL_MOCK_MARKER", marker_path.c_str());
@@ -310,11 +369,11 @@ int main(int argc, char** argv) {
 
     bool ok = false;
     if (mode == "edge") {
-        ok = RunEdge(apo_path);
+        ok = RunEdge(apo_path, engaged);
     } else if (mode == "flags") {
-        ok = RunFlags(apo_path, marker_path);
+        ok = RunFlags(apo_path, marker_path, engaged);
     } else if (mode == "inplace") {
-        ok = RunInplace(apo_path, marker_path);
+        ok = RunInplace(apo_path, marker_path, engaged);
     } else {
         std::printf("FAIL unknown mode %s\n", mode.c_str());
         CoUninitialize();

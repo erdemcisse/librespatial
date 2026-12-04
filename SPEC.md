@@ -135,8 +135,11 @@ engine's own downmix passes L/R through. SFX (`…},5`) is the fallback placemen
 by an installer probe ladder **SFX → MFX → LFX** because endpoints differ.
 
 Constraints: float32 passthrough where possible; bit-exact bypass; **added algorithmic
-latency ≤ 128 frames (2.67 ms) @ 48 kHz** (v0.1's 1024-frame/10 ms budget was too loose —
-it left no room for the WASAPI buffer); CPU ≤ 3 % of one core on a 2020 mid-range laptop
+latency ≤ 192 frames (4.0 ms) @ 48 kHz** (v0.1's 1024-frame/10 ms budget was too loose —
+it left no room for the WASAPI buffer; amended from 128 frames by owner decision D10,
+2026-12-04: the engine hands over a varying number of frames per call, so a 128-frame chain
+block needs a fixed 128-frame re-blocking delay in front of the 64-frame limiter look-ahead.
+A 64-frame block would have met 128 frames; the owner chose to keep the 128-frame block); CPU ≤ 3 % of one core on a 2020 mid-range laptop
 (§8).
 
 ## 4. DSP engine ("the core")
@@ -212,7 +215,7 @@ tools/                                 hrtf-convert, eq-gen, licence-gate
 ## 8. Test & quality bar
 
 Objective thresholds are frozen in `docs/EVALUATION.md` before implementation and may only
-change with a recorded reason. Summary: bit-exact bypass; ≤ 128 frames added latency;
+change with a recorded reason. Summary: bit-exact bypass; ≤ 192 frames added latency (D10);
 |ILD| ≤ 0.5 dB / |ITD| ≤ 1 sample symmetry; convolution correctness vs an **independently
 written** offline renderer (v0.1's "reference shares `spatial-core`" was a
 pass-by-construction bug — the reference must share no code with the engine); EQ

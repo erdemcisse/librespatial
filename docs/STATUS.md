@@ -8,6 +8,8 @@ Last updated: 2026-12-04.
 
 ## Snapshot
 
+**2026-12-04, second agent (WP13): the M2 chain runs inside the APO, offline, behind the bypass switch.** `LockForProcess` prepares `ProcessingChain` for the negotiated rate, channel count and mask, and a re-blocking FIFO turns the engine's varying period (about 480 frames, `u32ValidFrameCount`) into the chain's fixed 128 frames; `APOProcess` allocates nothing, the contract's `bypass` default (`false`, the current behaviour) still decides whether the stage runs, and a refused channel count (4, 6) or any prepare failure keeps the previous stage, reports only the child's latency and writes one non-RT log line. With no readable `.oshr` the chain runs on a C++ procedural set at the stream's rate that matches `tools/hrtf-convert.py --emit` tap for tap at 48 kHz. **ctest is now 23/23**, the clean rebuild has 0 warnings, the 12 affected tests ran 2400 times with 0 failures and once under the address sanitizer with 0 reports, and both gates are clean over **125 files** (rows 330-349). The added latency is **192 frames (4.0 ms at 48 kHz)** - 128 for the adapter plus the limiter's 64-frame look-ahead - above the frozen 128-frame budget, which is **owner decision D10**, not a choice this pass made. Nothing is committed, no live step was taken, and nothing has been heard through the engine yet; an independent review of the diff is the next action. **Review (rows 350-358):** the other agent reproduced the baseline and accepted WP13 after two fixes: the stage latency now follows the rate (it was a fixed 40000 hns at every rate) and the `stage active` log line names the HRIR set; ctest 23/23, 14 APO tests 50 times each with 0 failures. D10 is settled at 192 frames (row 359). Open: the author's re-read of the fix diff, and four smaller items under "Open defects".
+
 `LibreSpatial` is an Apache-2.0 system-wide spatial-audio and headphone-correction engine for
 Windows. The C++20 DSP core, the COM APO shell, the .NET 10 updater library and CLI, the
 endpoint installer and the self-tests build and pass (ctest 6/6, both gates clean, rows 38-39).
@@ -31,6 +33,27 @@ product renamed to LibreSpatial), and **WP1 is done**: the contract documents (`
 `DISTRIBUTION.md`, `PLATFORM.md` §5.1, `ARCHITECTURE.md`, `SPEC.md`, `LICENSING.md`) now answer
 the audit's R items, and each ends with a table of where the code does not match the contract
 yet and which work package fixes it (rows 54-57).
+
+**2026-12-04, second agent: the WP12 re-review is closed.** The nine review items R1-R9 all have a
+red row and a green row (rows 295-315): the LFE is a linear map of the centre pair at unity gain, the
+KEMAR path is binaural again (mirror in the converter, one joint onset over the pair), the limiter
+ramps its gain instead of stepping (largest per-sample gain change 0.026495 -> 0.000776 on a 0 dBFS
+burst), the SOFA azimuth sign is confirmed against the published standard, and a mono endpoint gets
+the mean of the two ears. ctest **15/15**, clean rebuild 0 warnings, both gates clean over **118
+files**. Nothing is committed and no live step was taken; independent acceptance of this second diff
+is outstanding, and WP7 step 1 (live) is the next step in "The task in progress".
+
+**2026-12-04, acceptance audit of that diff: one defect found and fixed (rows 317-324).** The
+baseline did not reproduce: ctest failed `os_m2_chain` once, and 65 of 200 plain runs of it failed
+(some with a segmentation fault, some with `R9 ... measured 1.582838`). The address sanitizer put
+it in the test fixture, not the engine: `build_set()` in `tests/m2_chain.cpp` wrote its 1 ms
+reflection at tap 78 of a 64-tap ear, so the left ear's reflection landed in the right ear's tap 14
+and the right ear's wrote 56 bytes past the end of the heap buffer. Every earlier `m2_chain` pass
+(rows 297, 307-312) was a lucky run on a corrupted heap and an asymmetric fixture. The fixture now
+has 128 taps and a `static_assert` that the reflection fits in one ear; no threshold moved. After
+it: 200/200 runs pass, the five M2 tests run clean under the address sanitizer (157 checks), ctest
+**15/15**, 0 warnings, both gates clean. One recorded value changed with the fixture: the mono
+render peak is 0.187500 (row 311 said 0.266885). R1-R9 themselves are accepted.
 
 **WP8 (make step 1 observable) is done offline.** The APO now accepts both spellings of
 32-bit float PCM including the engine's `WAVE_FORMAT_EXTENSIBLE` mix format (A30), writes a log
@@ -112,14 +135,33 @@ result once. The MSI is built by the pinned WiX 7.0.1 with deferred actions for
 Apply/Repoint/Verify/Restore/Unregister/Purge and validates clean, and
 `.github/workflows/release.yml` turns a `v*` tag into the assets of `DISTRIBUTION.md` section 6.
 
-Everything above is offline evidence on this machine: ctest 10/10, updater 52/52, tray 55/55,
-installer 221 checks, both gates clean over 104 files, and an MSI of 217088 bytes with a clean
+Everything above is offline evidence on this machine: ctest **15/15** (WP12 added `os_m2_layout`,
+`os_m2_upmix`, `os_m2_binaural`, `os_m2_limiter` and `os_m2_chain`, 153 checks after the review), updater 52/52,
+tray 55/55, installer 221 checks, both gates clean over **118** files, and an MSI of 217088 bytes
+with a clean
 `wix msi validate` (rows 76-85, rebuilt in rows 200-201). **Nothing has run inside `audiodg` since WP8**: the child chain,
 the activation log lines, the upgrade re-point and the whole release workflow are unit-,
 table- and parser-level evidence only.
 
-The tree has one local commit on `main` (row 230), made for the owner's public repository; it
-has not been pushed.
+**The M2 binaural engine exists offline** (WP12, rows 248-275): layout detection from the WAVE
+channel mask with a count fallback, 2.0/mono -> virtual 7.1 upmix (mid/side centre, all-pass plus
+15/17 ms delay decorrelation on the surrounds), 7.1 -> 2 ears through partitioned overlap-save
+convolution on the existing `ConvolverMatrix` (128-frame partitions, each direction's onset lag
+aligned out of the HRIR), a 64-frame look-ahead limiter with a 4x oversampled true-peak ceiling at
+-0.3 dBTP, and one `ProcessingChain` with a bit-exact bypass. Its 147 checks hold fixed numbers
+(64-frame latency, 0.966051 ceiling, zero allocations in `process()` counted by an overridden
+`operator new`); `tools/hrtf-convert.py --emit --layout 7.1` writes the procedural set they use.
+No HRTF data is committed and the APO does not call the chain yet - `apo/` was outside this
+package - so M2 is offline evidence only. **The review (2026-12-04, rows 284-292) found and fixed
+five defects test-first**: a set without a position below the head was refused, native 7.1 LFE
+was dropped (it now goes to both ears through the centre pair), the common onset lag mixed two
+thresholds, leaving bypass replayed stale delay lines, and SOFA azimuths were not converted to the
+container's + is right. ctest 15/15, 153 M2 checks, gates clean over 118 files. R6-R9 (KEMAR sets
+render diotic, limiter gain steps, the SOFA convention's source, mono output) are open, and the
+fixes await the original author's re-review.
+
+`main` holds 6 commits and matches `origin/main` (row 292); WP12 and its review fixes are
+uncommitted working-tree changes.
 
 ## Proof ledger
 
@@ -373,8 +415,182 @@ has not been pushed.
 | 245 | mutation: the `Repair-DesktopModulePath` call removed from `Install.ps1` in place, the check run, the bytes restored (SHA-256 compared) | 1 | `FAIL the installer repairs the module path before any action`, `1 failure(s)`; restored identical: True | 2026-12-04 |
 | 246 | `ctest --test-dir build-apo -C Release`; `python tests/release_check.py`; both gates | 0 / 0 / 0 / 0 | `100% tests passed out of 10`; 22 checks; `clean (104 file(s) considered)` / `104 files scanned, 0 finding(s)` | 2026-12-04 |
 | 247 | `gh run watch 47355976107 --exit-status` (CI on 5219894) | 0 | `conclusion: success`, all four jobs; the updater job printed `installer check: all checks passed (226 checks)` on the runner | 2026-12-04 |
+| 248 | `cmake --build build-apo --config Release --clean-first` | 0 | baseline: 0 warning lines in 65 output lines, `os_tests.exe` and `os_loopback.exe` rebuilt | 2026-12-04 |
+| 249 | `ctest --test-dir build-apo -C Release` | 0 | `100% tests passed, 0 tests failed out of 10` - `Total Test time (real) = 5.77 sec` | 2026-12-04 |
+| 250 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (104 file(s) considered)` | 2026-12-04 |
+| 251 | `python tools/licence_gate.py .` | 0 | `licence gate: 104 files scanned, 0 finding(s)` | 2026-12-04 |
+| 252 | red: `cmake --build build-apo --config Release` and `ctest --test-dir build-apo -C Release -R os_m2_layout --output-on-failure` with the mask-blind first cut of `detect_layout` | 0 / 8 | build 3 x `warning C4100: 'channel_mask': unreferenced parameter` (stub); `0% tests passed, 1 tests failed out of 1` - `FAIL 7.1 mask, 8 channels measured 0.000000 limit 1.000000`, `FAIL mask 0x63F -> 7.1 measured 0.000000 limit 8.000000` | 2026-12-04 |
+| 253 | after `layout_from_mask`/`detect_layout` in `core/include/os/layout.h`: same build; `ctest ... -R os_m2_layout`; `build-apo/Release/os_m2_layout.exe` | 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 1`; `== m2_layout: 49 checks, 0 failed ==` | 2026-12-04 |
+| 254 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (106 file(s) considered)` | 2026-12-04 |
+| 255 | `python tools/licence_gate.py .` | 0 | `licence gate: 106 files scanned, 0 finding(s)` | 2026-12-04 |
+| 256 | red: `cmake --build build-apo --config Release` with a copy-only first cut of the upmixer (L/R passthrough, virtual channels zeroed); `ctest --test-dir build-apo -C Release -R os_m2_upmix --output-on-failure` after correcting four checks that had passed a float as their boolean condition (always true) | 0 / 8 | build 0 warning lines; `0% tests passed, 1 tests failed out of 1`; `== m2_upmix: 20 checks, 8 failed ==`, incl. `FAIL FC is the mid signal 0.5*(L+R) measured 0.000000 limit 0.500000`, `FAIL SL first sample (720-sample delay) measured 2048.000000 limit 720.000000`, `FAIL BL side-path energy of an L impulse measured 0.000000 limit 0.250000` | 2026-12-04 |
+| 257 | after `core/src/upmix.cpp` (15 ms / 17 ms delay rings, first-order all-pass pair at +/-0.6, back pair at -3 dB): the same build; `ctest ... -R os_m2_upmix`; `build-apo/Release/os_m2_upmix.exe` | 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 1`; `== m2_upmix: 20 checks, 0 failed ==`. Two expectations had to be corrected in the test, both of them test bugs: SL/SR carry the side signal itself (the -3 dB belongs to the back pair only) and the mono check had used a float sum as its condition | 2026-12-04 |
+| 258 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (109 file(s) considered)` | 2026-12-04 |
+| 259 | `python tools/licence_gate.py .` | 0 | `licence gate: 109 files scanned, 0 finding(s)` | 2026-12-04 |
+| 260 | red: `cmake --build build-apo --config Release` with a renderer that maps each direction to its measurement but copies the HRIRs unaligned; `build-apo/Release/os_m2_binaural.exe` | 0 / 1 | build 0 warning lines; `== m2_binaural: 28 checks, 14 failed ==` - the measurement lag is still in both ears: `FAIL FL -30 deg left onset measured 30.000000 limit 0.000000`, `FAIL FL -30 deg left onset measured 40.000000 limit 10.000000`, `FAIL SL -90 deg left onset measured 50.000000 limit 20.000000` | 2026-12-04 |
+| 261 | after per-direction `align_onset` in `core/src/binaural.cpp` (common lag = earlier ear, both ears shifted, ITD kept): the same build; `ctest --test-dir build-apo -C Release -R os_m2_binaural`; the test binary | 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 1`; `== m2_binaural: 28 checks, 0 failed ==`, incl. `PASS interaural level symmetry (dB) measured 0.000000 limit 0.500000` and `PASS interaural time symmetry (samples) measured 0.000000 limit 1.000000`. The test labels had to be corrected (both ears printed the same name) - a reporting bug, not a DSP one | 2026-12-04 |
+| 262 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (112 file(s) considered)` | 2026-12-04 |
+| 263 | `python tools/licence_gate.py .` | 0 | `licence gate: 112 files scanned, 0 finding(s)` | 2026-12-04 |
+| 264 | red: `cmake --build build-apo --config Release` with a first-cut limiter that had no look-ahead and took the gain from the sample peak (`core/src/limiter.cpp`: `lookahead_ = 0`); `build-apo/Release/os_m2_limiter.exe` | 0 / 1 | build 0 warning lines; `== m2_limiter: 16 checks, 7 failed ==` - the look-ahead and the true-peak ceiling were absent: `FAIL look-ahead is 64 frames measured 0.000000 limit 64.000000`, `FAIL the impulse leaves at frame 64 measured 0.000000 limit 64.000000`, `FAIL true peak of the limited sine measured 1.356261 limit 0.966051`. Two of the seven were defects in the new test, found in the same step and fixed before the green run: the reference sine carried a float pi in a double phase (`measured 1.432240 limit 1.414214`) and the release run was 16384 frames = 341 ms, 1.7 time constants of the 200 ms release (`measured -1.304203 limit 0.000000`) | 2026-12-04 |
+| 265 | after the 4-phase Hann-windowed sinc detector, the 64-frame sliding minimum and the 200 ms release in `core/src/limiter.cpp`: `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release -R os_m2_limiter`; `build-apo/Release/os_m2_limiter.exe` | 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 1`; `== m2_limiter: 16 checks, 0 failed ==`, incl. `PASS look-ahead is 64 frames measured 64.000000 limit 64.000000`, `PASS the impulse leaves at frame 64 measured 64.000000 limit 64.000000`, `PASS true peak of the limited sine measured 0.965916 limit 0.966051`, `PASS true peak of a 1 kHz sine measured 0.966051 limit 0.966051`, `PASS gain returns to unity after a burst (200 ms release) measured -0.007450 limit 0.000000` | 2026-12-04 |
+| 266 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (115 file(s) considered)` | 2026-12-04 |
+| 267 | `python tools/licence_gate.py .` | 0 | `licence gate: 115 files scanned, 0 finding(s)` | 2026-12-04 |
+| 268 | red: `cmake --build build-apo --config Release` with a first-cut chain (`core/src/chain.cpp`) that rendered even when bypass was set, allocated a `std::vector` per `process()` call and never ran the limiter; `build-apo/Release/os_m2_chain.exe` | 0 / 1 | build 0 warning lines (after two compile errors of my own in the new files: the upmixer's output pointer type and a JSON literal); `== m2_chain: 34 checks, 6 failed ==` - `FAIL latency is the 64-frame look-ahead measured 0.000000 limit 64.000000`, `FAIL process allocates nothing (stereo) measured 32.000000 limit 0.000000`, `FAIL process allocates nothing (7.1) measured 32.000000 limit 0.000000`, `FAIL bypass is a bit-exact copy measured 4096.000000 limit 0.000000`, `FAIL bypass allocates nothing measured 16.000000 limit 0.000000`, `FAIL true peak stays at or under -0.3 dBTP measured 1.308767 limit 0.966051` | 2026-12-04 |
+| 269 | after the bypass copy, the limiter stage and `latency_frames()` in `core/src/chain.cpp` (no allocation left in `process()`): `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release -R os_m2_chain`; `build-apo/Release/os_m2_chain.exe` | 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 1`; `== m2_chain: 34 checks, 0 failed ==`, incl. `PASS latency is the 64-frame look-ahead measured 64.000000 limit 64.000000`, `PASS process allocates nothing (stereo) measured 0.000000 limit 0.000000`, `PASS bypass is a bit-exact copy measured 0.000000 limit 0.000000`, `PASS true peak stays at or under -0.3 dBTP measured 0.964236 limit 0.966051`, `PASS channels 2 to 7 are zeroed, the count never changes measured 0.000000 limit 0.000000`, `PASS the working set does not grow while processing measured 77568.000000 limit 77568.000000` | 2026-12-04 |
+| 270 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (118 file(s) considered)` | 2026-12-04 |
+| 271 | `python tools/licence_gate.py .` | 0 | `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 272 | red: `python tools/hrtf-convert.py --emit build-apo/wp12-red.oshr --layout 7.1` before the flag existed | 2 | `hrtf-convert.py: error: argument mode: invalid choice: '7.1' (choose from 'kemar', 'sofa')` - the 7.1 emitter did not exist | 2026-12-04 |
+| 273 | after the procedural emitter and the new selftest gates in `tools/hrtf-convert.py`: `python tools/hrtf-convert.py --selftest`; `--emit build-apo/wp12-71.oshr --layout 7.1`; `--verify build-apo/wp12-71.oshr`; `build-apo/Release/os_tests.exe build-apo/wp12-71.oshr` | 0 / 0 / 0 / 0 | `== selftest passed ==` (14 gates), incl. `PASS woodworth: 90 deg is 31 samples 31`, `PASS woodworth: 30 deg is 13 samples 13`, `PASS emit 7.1: the ITD is in the file 31`, `PASS emit 7.1: align_onset keeps the ITD 31`; `wrote build-apo/wp12-71.oshr: 7 positions at 48000 Hz`; `rate=48000 ir_len=128 positions=7`; `PASS interop: python-written .oshr readable by C++`, `== 1 checks, 0 failed ==`. One gate in the first selftest run failed because `align_onset` returns a new list and the gate ignored the return value; fixed before this run | 2026-12-04 |
+| 274 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (118 file(s) considered)` | 2026-12-04 |
+| 275 | `python tools/licence_gate.py .` | 0 | `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 276 | `cmake --build build-apo --config Release --clean-first`, full output to `build-apo/wp12-build.log` | 0 | `build_exit=0`; **0 warning lines** in 83 log lines; every target rebuilt, including the five `os_m2_*` executables and `os_tests` | 2026-12-04 |
+| 277 | `ctest --test-dir build-apo -C Release` | 0 | `100% tests passed out of 15`, `Total Test time (real) =   7.03 sec`; the ten previous tests plus `os_m2_upmix`, `os_m2_layout`, `os_m2_binaural`, `os_m2_limiter`, `os_m2_chain` | 2026-12-04 |
+| 278 | `python tools/forbidden_terms.py .` | 0 | `forbidden-terms: clean (118 file(s) considered)` | 2026-12-04 |
+| 279 | `python tools/licence_gate.py .` | 0 | `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 280 | `python tools/forbidden_terms.py .` (after the WP12 doc update: Snapshot, work-package row, task in progress, open defects, quirks, `.plan-mode/plan.md`) | 0 | `forbidden-terms: clean (118 file(s) considered)` | 2026-12-04 |
+| 281 | `python tools/licence_gate.py .` (same tree) | 0 | `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 282 | `python tools/forbidden_terms.py .` (the closing pair for WP12; only this table's text changed after it) | 0 | `forbidden-terms: clean (118 file(s) considered)` | 2026-12-04 |
+| 283 | `python tools/licence_gate.py .` (same tree) | 0 | `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 284 | review baseline: `cmake --build build-apo --config Release --clean-first`; `ctest --test-dir build-apo -C Release` (the build picked up the reviewer's new red checks R1-R4, written while it ran, so this is the red run, not a pristine baseline) | 0 / 8 | 0 warning lines; `87% tests passed, 2 tests failed out of 15`: `os_m2_binaural`, `os_m2_chain`; the 13 other tests pass | 2026-12-04 |
+| 285 | red: `build-apo/Release/os_m2_binaural.exe`; `build-apo/Release/os_m2_chain.exe` | 1 / 1 | `== m2_binaural: 32 checks, 4 failed ==`: `FAIL R1 a set without a (0,-90) position prepares` (`no measurement within 45 deg`), `FAIL R2 LFE reaches the left ear measured 0.000000 limit 0.500000` (and right), `FAIL R3 FL lag uses one threshold for both ears measured 10.000000 limit 30.000000`; `== m2_chain: 36 checks, 1 failed ==`: `FAIL R4 silence after leaving bypass is exact silence measured 0.717080 limit 0.000000` | 2026-12-04 |
+| 286 | red: `python tools/hrtf-convert.py --selftest` with gate R5 (SOFA azimuth, + is left, -> container, + is right) | 1 | `NameError: name 'sofa_azimuth_to_oshr' is not defined` - `load_sofa` passed SOFA azimuths through unconverted | 2026-12-04 |
+| 287 | after `sofa_azimuth_to_oshr` and its use in `load_sofa`: `python tools/hrtf-convert.py --selftest` | 0 | `== selftest passed ==`, 21 PASS lines incl. `PASS sofa azimuth 90.0 -> container -90.0`, `PASS sofa azimuth 270.0 -> container 90.0`, `PASS sofa azimuth 180.0 -> container 180.0` | 2026-12-04 |
+| 288 | after the fixes (LFE through the centre pair and never searched, one-threshold pair onset in `core/src/binaural.cpp`; reset on the first active block after bypass in `core/src/chain.cpp`): `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release`; `os_m2_binaural.exe` | 0 / 8 / 1 | 0 warning lines; `os_m2_binaural` failed: R1-R4 pass, four original checks fail because they asserted the old silent-LFE design (`FAIL LFE renders silence into both ears measured 0.500000`, `FAIL measured lag found on the seven directions measured 240 limit 210`, `FAIL left/right ear energy of all directions measured 2.500000 limit 2.187500`) | 2026-12-04 |
+| 289 | after changing those four expectations to the new design's fixed numbers (8 bed channels: lag 8 x 30 = 240, energy 8 x 0.3125 = 2.5, LFE peak 0.5 in both ears): same build; `ctest`; `os_m2_binaural.exe` | 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 15`; `== m2_binaural: 32 checks, 0 failed ==`, `== m2_chain: 36 checks, 0 failed ==` (allocation check still 0) | 2026-12-04 |
+| 290 | `cmake --build build-apo --config Release --clean-first` (log `build-apo/review-clean.log`); `ctest --test-dir build-apo -C Release`; the five `os_m2_*.exe`; `python tools/hrtf-convert.py --selftest` | 0 / 0 / 0 / 0 | 0 warning lines in 83 log lines; `100% tests passed out of 15`, 7.50 s; m2 checks 49 + 20 + 32 + 16 + 36 = **153**, 0 failed; `== selftest passed ==` | 2026-12-04 |
+| 291 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (code fixed, before this doc edit) | 0 / 0 | `forbidden-terms: clean (118 file(s) considered)`; `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 292 | `git log --oneline \| wc -l`; `git status -sb` | 0 / 0 | `6` commits; `## main...origin/main` - the "one local commit, not pushed" text was stale; corrected below | 2026-12-04 |
+| 293 | after the `os/oshr.h` comment fix (`align_onset` does not renormalise; drift reported by the WP12 author): `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release` | 0 / 0 | 0 warning lines; `100% tests passed out of 15` | 2026-12-04 |
+| 294 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after this STATUS edit; only this table's text changed after it) | 0 / 0 | `forbidden-terms: clean (118 file(s) considered)`; `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
 
+| 295 | `cmake --build build-apo --config Release --clean-first` (log `build-apo/plan-clean.log`) | 0 | 83 log lines, **0** matching `/warning/i` | 2026-12-04 |
+| 296 | `ctest --test-dir build-apo -C Release` | 0 | `100% tests passed, 0 tests failed out of 15`, `7.95 sec` | 2026-12-04 |
+| 297 | the five `build-apo/Release/os_m2_*.exe` (`layout`, `upmix`, `binaural`, `limiter`, `chain`) | 0 | 49 + 20 + 32 + 16 + 36 = **153** checks, 0 failed | 2026-12-04 |
+| 298 | `python tools/hrtf-convert.py --selftest` | 0 | `== selftest passed ==` | 2026-12-04 |
+| 299 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (the baseline pair, before any edit) | 0 / 0 | `forbidden-terms: clean (118 file(s) considered)`; `licence gate: 118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 300 | KEMAR documentation read (`hrtfdoc.txt`, `KEMAR-FAQ.txt`, HTTP 200) for the file-name azimuth sign | 0 | "The file ``H0e090a.dat'' contains the left and right ear impulse responses for a source directly to the right of the listener."; "for the HRTF responses for a source 45 degrees to the right of the head at 0 degrees elevation, use ``L0e045a.dat'' for the left ear and ``L0e315a.dat'' for the right ear"; FAQ: "the left ear response at azimuth theta would be equal to the right ear response at azimuth 360 - theta" - so the sign matches the container's "+ is right" and the mirror is right(a) = left((360 - a) mod 360) | 2026-12-04 |
+| 301 | red R6: `python tools/hrtf-convert.py --selftest` with the new KEMAR gate (a converted single-ear set must show a non-zero ITD at +-90 deg) | 1 | `FAIL kemar: every pair is binaural, not one ear duplicated 3`; `FAIL kemar: +90 deg left ear arrives later 0`; `FAIL kemar: -90 deg left ear arrives earlier missing`; `== selftest FAILED ==` | 2026-12-04 |
+| 302 | after the mirror in `load_kemar` (right(a) = left((360 - a) mod 360), one joint onset over the pair, azimuth normalised to -180..180): `python tools/hrtf-convert.py --selftest` | 0 | `== selftest passed ==`, 25 PASS incl. `PASS kemar: the pair at +-90 deg is not one ear duplicated 2`, `PASS kemar: +90 deg left ear arrives later 20`, `PASS kemar: -90 deg left ear arrives earlier -20`, `PASS kemar: the front pair is symmetric 0` | 2026-12-04 |
+| 303 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after R6) | 0 / 0 | `clean (118 file(s) considered)`; `118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 304 | red R7: `cmake --build build-apo --config Release`; `build-apo/Release/os_m2_limiter.exe` with the new `test_smooth_gain` (largest sample-to-sample gain change on a 0 dBFS burst) | 0 / 1 | 0 warning lines; `== m2_limiter: 18 checks, 1 failed ==`: `FAIL the gain moves along the look-ahead, not in one sample measured 0.026495 limit 0.002000`, `PASS the burst still lands on the ceiling measured 0.931174` | 2026-12-04 |
+| 305 | first ramp attempt (a 64-frame ramp over `need_` sized lookahead + 1): same build; `os_m2_limiter.exe` | 0 / 1 | 0 warning lines; `FAIL the impulse is limited to the ceiling measured 0.970294 limit 0.966051` - the true-peak kernel is centred at `n - taps/2`, so the detector sees a peak 8 samples after the sample that caused it and a 64-frame ramp finishes 8 frames late | 2026-12-04 |
+| 306 | `grep -in warning build-apo/r7-green-build.log` (the 0-warning gate on that build) | 0 | one line: `core/src/limiter.cpp(114,23): warning C4456: declaration of 'n' hides previous local declaration` - the ramp loop's `n` shadowed the frame index | 2026-12-04 |
+| 307 | after `ramp_ = lookahead_ - kLimiterDetectorLag` (56 frames) and renaming the ramp loop's `n` to `kept`: `cmake --build build-apo --config Release`; `os_m2_limiter.exe` | 0 / 0 | 0 warning lines; `== m2_limiter: 18 checks, 0 failed ==`, `PASS the impulse is limited to the ceiling measured 0.966051 limit 0.966051`, `PASS the gain moves along the look-ahead, not in one sample measured 0.000776 limit 0.002000`, `PASS the burst still lands on the ceiling measured 0.931171 limit 0.966051` | 2026-12-04 |
+| 308 | `ctest --test-dir build-apo -C Release` (R6 and R7 in) | 0 | `100% tests passed, 0 tests failed out of 15`, `8.26 sec` | 2026-12-04 |
+| 309 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after R7) | 0 / 0 | `clean (118 file(s) considered)`; `118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 310 | red R9: `cmake --build build-apo --config Release`; `build-apo/Release/os_m2_chain.exe` with a mono stream rendered through an asymmetric centre pair (0.5 / 0.25) | 0 / 1 | 0 warning lines; `== m2_chain: 38 checks, 1 failed ==`: `FAIL R9 a mono endpoint is the mean of the two ears measured 1.000000 limit 1.500000` - the mono channel was the left ear alone | 2026-12-04 |
+| 311 | after the mono ear average in `core/src/chain.cpp`: same build; `os_m2_chain.exe` | 0 / 0 | 0 warning lines; `== m2_chain: 38 checks, 0 failed ==`, `PASS R9 a mono endpoint is the mean of the two ears measured 1.500000 limit 1.500000`, `PASS mono is upmixed and rendered through the centre pair measured 0.266885 limit 0.100000` (label renamed from "to the left ear"; threshold unchanged) | 2026-12-04 |
+| 312 | `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release` (all nine review items in) | 0 / 0 | 0 warning lines; `100% tests passed, 0 tests failed out of 15`, `8.19 sec` | 2026-12-04 |
+| 313 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after R7 and R9, before this doc edit) | 0 / 0 | `clean (118 file(s) considered)`; `118 files scanned, 0 finding(s)` | 2026-12-04 |
+| 314 | R8: read SOFA specifications 0.6, section 3.7.2 "Spherical" (public standard, HTTP 200) for the sign R5 assumed | 0 | "Azimuth angle 0...360: Front, eye-level 0; Left, eye-level 90; Back, eye-level 180"; "Elevation angle -90...90: ... Above 90, Below -90" - positive azimuth is **left**, so `sofa_azimuth_to_oshr`'s negation to the container's "+ is right" is correct; the reader's own documentation agrees ("phi (azimuth in degree, measured counterclockwise from the X axis) ... The Y axis (0 1 0) is the left side of the listener"). R5 confirmed, no code change | 2026-12-04 |
+| 315 | `python tools/hrtf-convert.py --selftest` (both converted-set gates re-run at the end) | 0 | `== selftest passed ==`, incl. `PASS sofa azimuth 90.0 -> container -90.0` and the four KEMAR rows | 2026-12-04 |
+| 316 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after the WP12 re-review doc edit: Snapshot, rows 295-315, "The task in progress", the WP12 work-package row, the residuals bullet, `docs/DATA.md`, `.plan-mode/plan.md`; only this table's text changed after it) | 0 / 0 | `forbidden-terms: clean (118 file(s) considered)`; `licence gate: 118 files scanned, 0 finding(s)` + `OK` | 2026-12-04 |
+| 317 | acceptance audit baseline: `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release`; then `ctest ... --rerun-failed --output-on-failure` | 0 / 8 / 0 | 0 warning lines; `93% tests passed, 1 tests failed out of 15` - `15 - os_m2_chain (Failed)`; the rerun passed 1/1. Does **not** reproduce row 312 | 2026-12-04 |
+| 318 | `build-apo/Release/os_m2_chain.exe` 200 times in a loop (Git Bash) | 65 of 200 non-zero | some exits 139 (segmentation fault), the others `FAIL R9 a mono endpoint is the mean of the two ears measured 1.582838 limit 1.500000`: a flaky test, not a stable red | 2026-12-04 |
+| 319 | address-sanitizer build of `os_m2_chain` in a scratch tree outside the repo (PowerShell: `cmake -S . -B <scratch> -DCMAKE_TRY_COMPILE_CONFIGURATION=Release "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Zi /fsanitize=address /DNDEBUG" "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/DEBUG /INCREMENTAL:NO"`; `cmake --build <scratch> --config Release --target os_m2_chain`; run the exe) | 0 / 0 / 1 | `AddressSanitizer: heap-buffer-overflow` READ of size 4 in `build_set`, `tests/m2_chain.cpp:72`, "56 bytes after 512-byte region": `h[kHrirLag + 48]` = tap 78 of a 64-tap ear (2 x 64 floats = 512 bytes). Red for the fix | 2026-12-04 |
+| 320 | after the fixture fix (`kHrirTaps` 64 -> 128, named `kReflectionLag = 48`, `static_assert(kHrirLag + kReflectionLag < kHrirTaps)`): same sanitizer build, `os_m2_chain.exe` 50 times | 0 / 0 | 0 of 50 failed, no sanitizer report; `== m2_chain: 38 checks, 0 failed ==` | 2026-12-04 |
+| 321 | `cmake --build build-apo --config Release`; `os_m2_chain.exe` 200 times; `ctest --test-dir build-apo -C Release` | 0 / 0 / 0 | 0 warning lines; 0 of 200 failed; `PASS R9 ... measured 1.500000`, `PASS mono is upmixed and rendered through the centre pair measured 0.187500 limit 0.100000` (was 0.266885 on the corrupted fixture, threshold unchanged); `100% tests passed out of 15`, 7.56 s | 2026-12-04 |
+| 322 | the sanitizer build of `os_m2_layout`, `os_m2_upmix`, `os_m2_binaural`, `os_m2_limiter`, `os_m2_chain`, each run once | 0 each | 49 + 20 + 32 + 18 + 38 = **157** checks, 0 failed, no sanitizer report in any | 2026-12-04 |
+| 323 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after the fixture fix, before this doc edit) | 0 / 0 | `clean (118 file(s) considered)`; `OK` | 2026-12-04 |
+| 324 | `cmake --build build-apo --config Release --clean-first`; `ctest --test-dir build-apo -C Release`; `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` (after this doc edit; only this row was added after it) | 0 / 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 15`, 5.57 s; `clean (118 file(s) considered)`; `118 files scanned, 0 finding(s)` + `OK` | 2026-12-04 |
+| 325 | review of the other agent's fix (rows 317-324), baseline: `cmake --build build-apo --config Release --clean-first` | 0 | 0 lines matching `/warning/i`, 0 matching `/ error /i`, 22 s | 2026-12-04 |
+| 326 | `ctest --test-dir build-apo -C Release` (same tree) | 0 | `100% tests passed out of 15`, `Total Test time (real) = 5.94 sec` | 2026-12-04 |
+| 327 | `build-apo/Release/os_m2_chain.exe` 200 times (Git Bash loop) | 0 | `runs=200 failures=0`; last run `== m2_chain: 38 checks, 0 failed ==` | 2026-12-04 |
+| 328 | one full `os_m2_chain.exe` listing, plus the fixture read (``tests/m2_chain.cpp:43-96``) | 0 | 38 PASS, 0 FAIL, incl. `PASS R9 a mono endpoint is the mean of the two ears measured 1.500000 limit 1.500000` and `PASS mono is upmixed and rendered through the centre pair measured 0.187500 limit 0.100000` (both identical to row 321); `kHrirTaps = 128`, `kReflectionLag = 48`, `static_assert(kHrirLag + kReflectionLag < kHrirTaps, "the reflection must fit in one ear")`, and the pair write lands at tap 128+30 = 158 of a 256-float position buffer | 2026-12-04 |
+| 329 | **STEP 0 verdict** (no command: review of rows 317-324 against the reproduced baseline above) | - | **PASS**. Rows 321 and 324 reproduce (0 warnings, 15/15, 0 of 200 runs failed, same measured values); the row 319 heap-buffer-overflow is fixed by construction (30 + 48 = 78 < 128 taps per ear, every write bounded) and no threshold moved; accepted, nothing to fix. | 2026-12-04 |
+| 330 | gates after the D10 and WP13 claim edit: `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` | 0 / 0 | `forbidden-terms: clean (118 file(s) considered)`; `licence gate: 118 files scanned, 0 finding(s)`, `OK` | 2026-12-04 |
+| 331 | red: first build after the WP13 C++ append, `cmake --build build-apo --config Release` | 0 | 3 warnings, all C4244 float/double conversions in the two new tests (`tests/chain_spatial.cpp`, `tests/m2_procedural.cpp`); 0 errors | 2026-12-04 |
+| 332 | after the explicit casts: same build | 0 | 0 warnings, 0 errors | 2026-12-04 |
+| 333 | red: `ctest --test-dir build-apo -C Release --output-on-failure` | 8 | `48% tests passed, 12 tests failed out of 23`, `Total Test time (real) = 6.56 sec`; 11 `"***Exception: SegFault"` (os_chain_host, os_chain_edge, os_chain_flags, os_chain_inplace, os_hook_guard, os_chain_spatial, os_chain_spatial_fallback and the four `_engaged` twins) plus os_m2_procedural | 2026-12-04 |
+| 334 | diagnosis of the segfault, read-only: `build-apo/Release/os_apo_smoke.exe` against `build-apo/test/Release/LibreSpatialApo.dll`, an unbuffered `stdout` and temporary prints | - | the APO loaded and instantiated; the crash was inside the first `LockForProcess`, at `session_.swap(next); stage_latency_.store(next->stage_active ...)`: after the swap `next` holds the previous (null) session, so the flag read dereferenced null. The prints were removed afterwards | 2026-12-04 |
+| 335 | after reading `next->stage_active` before the swap (`apo/src/chain_apo.cpp:479-483`): rebuild; `ctest` | 0 / 8 | 0 warnings; `83% tests passed, 4 tests failed out of 23` (os_chain_flags, os_m2_procedural, os_chain_spatial, os_chain_flags_engaged), `Total Test time (real) = 8.90 sec` - every segfault gone | 2026-12-04 |
+| 336 | the three remaining causes, all test-side: `tests/m2_procedural.cpp` spawns the interpreter with `_spawnv` instead of `std::system` (cmd strips a leading quote: "The filename, directory name, or volume label syntax is incorrect."), `tests/chain_edge.cpp:286` expects `engaged ? 40000 + 12345 : 12345` for the locked mock child, and the engaged silence checks in `tests/chain_spatial.cpp` moved above the 100-block allocation loop | - | the tool prints `wrote ...procedural-emit2.oshr: 7 positions at 48000 Hz` when called directly, so the failure was the harness, not the product | 2026-12-04 |
+| 337 | green build: `cmake --build build-apo --config Release` | 0 | 0 warnings, 0 errors | 2026-12-04 |
+| 338 | green: `ctest --test-dir build-apo -C Release --output-on-failure` | 0 | `100% tests passed out of 23`, `Total Test time (real) = 7.95 sec`; the new tests are os_m2_adapter, os_m2_procedural, os_chain_spatial, os_chain_spatial_fallback and the four `_engaged` twins | 2026-12-04 |
+| 339 | `build-apo/Release/os_m2_adapter.exe` | 0 | `== m2_adapter: 10 checks, 0 failed ==`, incl. `PASS the adapter adds exactly one chain block measured 128.000000 limit 128.000000`, `PASS every block size matches the direct 128-frame render measured 0.000000` over {1, 127, 128, 129, 480, 481, 2048}, `PASS the match is bit-exact, not approximate`, `PASS process() allocates nothing measured 0.000000` | 2026-12-04 |
+| 340 | `build-apo/Release/os_m2_procedural.exe <python> tools/hrtf-convert.py <scratch>.oshr` | 0 | `== m2_procedural: 20 checks, 0 failed ==`, incl. `PASS every tap matches the tool bit for bit`, `PASS woodworth: 90 deg is 31 samples`, `PASS the set carries the 30-sample measurement lag`, `PASS 192 kHz grows the tap count measured 181.000000` | 2026-12-04 |
+| 341 | sanitizer tree: `cmake -S . -B <scratch> -DBUILD_APO=ON ... '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Zi /fsanitize=address /DNDEBUG'` plus `/DEBUG` on the EXE and the SHARED linker, then the eight new targets | 0 | configure exit 0, build exit 0, 0 warnings; without `-DBUILD_APO=ON` the APO targets do not exist, and without the shared-linker `/DEBUG` every DLL links with LNK4302 | 2026-12-04 |
+| 342 | the eight sanitizer runs: os_m2_adapter, os_m2_procedural, os_chain_spatial engaged and fallback, os_chain_host and `_engaged`, os_chain_edge and `_engaged` | 0 | every run exit 0 and **0** `ERROR: AddressSanitizer` lines; `== m2_adapter: 10 checks, 0 failed ==`, `== m2_procedural: 20 checks, 0 failed ==`, the six chain runs `all checks passed` | 2026-12-04 |
+| 343 | stability: `ctest --test-dir build-apo -C Release -R '<12 tests>' --repeat until-fail:200 --output-on-failure` | 0 | `100% tests passed out of 12`, `Total Test time (real) = 998.34 sec`, 2400 `Passed` lines and 0 `Failed` - 200 runs of every affected test | 2026-12-04 |
+| 344 | red gate: `python tools/forbidden_terms.py .` | 1 | 33 findings, all in the ten `*.log` files I had written at the repository root: the checkout path itself contains a string the gate forbids, so every captured build line tripped it | 2026-12-04 |
+| 345 | after moving those ten logs out of the tree (copy to `%TEMP%\ls-logs` then remove), same gate while the stability loop was still running | 1 | 1 finding: `ctest-wp13-200x.log`, the running job's redirect target | 2026-12-04 |
+| 346 | final clean rebuild: `cmake --build build-apo --config Release --clean-first` | 0 | 0 `warning C|LNK|MSB` lines, 0 ` error ` lines | 2026-12-04 |
+| 347 | final `ctest --test-dir build-apo -C Release --output-on-failure` | 0 | `100% tests passed out of 23`, `Total Test time (real) = 9.07 sec` | 2026-12-04 |
+| 348 | `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` | 0 / 0 | `forbidden-terms: clean (125 file(s) considered)`; `licence gate: 125 files scanned, 0 finding(s)`, `OK` | 2026-12-04 |
+| 349 | after this doc edit (Snapshot, task, WP13 row, rows 330-348, four quirks, "Not verified"): `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` | 0 / 0 | `forbidden-terms: clean (125 file(s) considered)`; `licence gate: 125 files scanned, 0 finding(s)`, `OK` | 2026-12-04 |
+| 350 | **WP13 review, reviewing agent**: baseline `cmake --build build-apo --config Release --clean-first` | 0 | 0 `warning C\|LNK\|MSB` lines - reproduces row 346 | 2026-12-04 |
+| 351 | `ctest --test-dir build-apo -C Release --output-on-failure`; both gates | 0 / 0 / 0 | `100% tests passed out of 23`, `Total Test time (real) = 9.21 sec`; `forbidden-terms: clean (125 file(s) considered)`; `licence gate: 125 files scanned, 0 finding(s)` - reproduces rows 347-348 | 2026-12-04 |
+| 352 | review finding **WP13-R1** (read-only): `kStageLatency` is a fixed 40000 hns and `LockForProcess` stored it at every rate, while the limiter look-ahead is 64 **frames** (`core/include/os/limiter.h:13`), so 192 frames are 43537 hns at 44.1 kHz and 20000 at 96 kHz; the D10 row already claimed those per-rate values. Every latency check ran at 48 kHz, so nothing caught it. **WP13-R2**: the `stage active` line did not say whether the stage runs on a `.oshr` file or the built-in set, or why a file was rejected - the live WP7 log could not tell them apart | - | two defects, both in `apo/src/chain_apo.cpp` | 2026-12-04 |
+| 353 | red: `tests/chain_spatial.cpp` fallback mode locks stereo at 44.1 and 96 kHz and expects 43537 / 20000, and expects `set built-in` in the log; `ctest --test-dir build-apo -C Release -R os_chain_spatial_fallback --output-on-failure` | 8 | `FAIL rate: 192 frames at 44.1 kHz report 43537`, `FAIL rate: 192 frames at 96 kHz report 20000`, `FAIL log: the stage-active line names the HRIR set it runs on`, `chain spatial: 3 failure(s)` | 2026-12-04 |
+| 354 | fix: `FramesToHns(reblocker.added_latency_frames() + chain.latency_frames(), rate)` rounded to nearest, computed before the swap; `Rtsession::hrir_set` = `file` or `built-in (<reason>)`, appended to the `stage active` line; rebuild; `ctest -R os_chain_spatial --output-on-failure` | 0 / 0 | 0 warnings; `100% tests passed out of 2`; log reads `stage active: 2 ch 44100 Hz mask 0x3 capacity 2048 set built-in (oshr: cannot read file)` | 2026-12-04 |
+| 355 | `cmake --build build-apo --config Release --clean-first` | 0 | 0 `warning C\|LNK\|MSB` lines | 2026-12-04 |
+| 356 | `ctest --test-dir build-apo -C Release --output-on-failure` | 0 | `100% tests passed out of 23`, `Total Test time (real) = 8.15 sec` | 2026-12-04 |
+| 357 | stability: `ctest --test-dir build-apo -C Release -R "os_chain_\|os_hook_guard\|os_m2_adapter\|os_m2_procedural" --repeat until-fail:50` | 0 | `100% tests passed out of 14`, `Total Test time (real) = 264.92 sec`, 700 `Passed` lines, 0 failed. 50 runs each, not 200; no sanitizer pass after the fix (the row 341 tree was in a scratch folder) | 2026-12-04 |
+| 358 | after this doc edit (rows 350-358, task, WP13 row, open defects, Snapshot): `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` | 0 / 0 | `forbidden-terms: clean (125 file(s) considered)`; `licence gate: 125 files scanned, 0 finding(s)`, `OK` | 2026-12-04 |
+| 359 | **owner decision D10 = (a)**, "Amend budget to 192": `SPEC.md` section 3 and section 8, `docs/EVALUATION.md` O2 plus a recorded-reason note, `docs/ARCHITECTURE.md` section 5 table (new re-blocking row, total 192, budget 192); then `python tools/forbidden_terms.py .`; `python tools/licence_gate.py .` | 0 / 0 | `forbidden-terms: clean (125 file(s) considered)`; `licence gate: 125 files scanned, 0 finding(s)`, `OK` | 2026-12-04 |
 ## The task in progress
+
+**WP13 review (rows 350-358): accepted by the reviewing agent after two fixes - WP13-R1, the stage latency now follows the sample rate (43537 hns at 44.1 kHz, 20000 at 96 kHz), and WP13-R2, the `stage active` log line names the HRIR set (`file` or `built-in (<reason>)`).** The second agent re-reads that fix diff (`apo/src/chain_apo.cpp`, `apo/include/chain_apo.h`, `tests/chain_spatial.cpp`) before the WP13 row is marked done; **D10 is settled: the budget is 192 frames (4.0 ms) at 48 kHz (row 359).** Earlier: **WP13 (the M2 chain wired into the APO, offline) is implemented and awaited an independent review (rows 330-349).** Its author also self-reviewed the diff, so per AGENTS.md 4.5 the package row stays open until the other agent has read it. Two owner questions were open then: **D10** (now settled, row 359) and D9 (still open, unchanged).
+
+Next concrete step - prove the offline baseline, then hand the diff over:
+
+```
+cmake --build build-apo --config Release --clean-first   # exit 0, 0 warnings
+ctest --test-dir build-apo -C Release                    # expect 100% tests passed out of 23
+python tools/forbidden_terms.py .                        # exit 0, "clean (125 file(s) considered)"
+python tools/licence_gate.py .                           # exit 0, "125 files scanned, 0 finding(s)"
+git -c safe.directory=* add -N .
+git -c safe.directory=* diff > %TEMP%\librespatial-wp13.diff
+git -c safe.directory=* reset
+```
+
+Then: the reviewer reads `%TEMP%\librespatial-wp13.diff` against the WP13 row's acceptance line (done, rows 350-358; D10 answered, row 359). Everything only the live run can prove is listed under "Not verified" below, and **WP7 step 1 (live)** still needs the owner's per-session go-ahead plus the `live-apo-check` skill - this pass changed nothing about it.
+
+**WP12 acceptance audit (rows 317-324):** the second diff is accepted after one fix - the
+`m2_chain` fixture overflowed its HRIR buffer and made the test flaky (65/200 failures); it is
+fixed, sanitizer-clean and 200/200 stable. The WP12 row stays "ready for review" only until the
+owner commits; no other reviewer action is open.
+
+**WP12 is re-reviewed and closed (rows 295-315); nothing in it is open.** All nine review items
+have a red row and a green row: R1-R4 accepted on the evidence, R5 confirmed against the SOFA 0.6
+table (row 314), R6 KEMAR mirroring fixed in the converter (rows 300-302), R7 the limiter now ramps
+its gain over 56 of its 64 frames (rows 304-307), R8 the standard was opened and quoted (row 314),
+R9 a mono endpoint now gets the mean of the two ears (rows 310-311). Two things are **not** proven:
+independent acceptance of this second diff (the agent that wrote it also checked it - the original
+author should re-read the diff before the work-package row says done), and anything live.
+
+The next concrete step is the one this repository has waited for since row 36: **WP7 step 1, live**,
+which needs the owner's per-session go-ahead and the `live-apo-check` skill, with `Install.ps1`
+called directly (never the MSI). First command, always - prove the offline baseline before touching
+the machine:
+
+```
+cmake --build build-apo --config Release --clean-first
+ctest --test-dir build-apo -C Release            # expect 100% tests passed out of 15
+```
+
+If the owner prefers to keep the machine untouched, the offline alternative is wiring
+`ProcessingChain` into `APOProcess`: the M2 engine exists and passes its checks, the APO still runs
+an identity stage (the `APOProcess` bullet under "Open defects and known risks").
+
+The original reviewer commands for WP12, kept for the re-review:
+
+```
+cmake --build build-apo --config Release --clean-first
+ctest --test-dir build-apo -C Release
+python tools/forbidden_terms.py .
+python tools/licence_gate.py .
+git -c safe.directory=* add -N .
+git -c safe.directory=* diff > %TEMP%\librespatial-wp12.diff
+git -c safe.directory=* reset
+```
+
+The three `git` lines regenerate the hand-off diff from the working tree: they stage intent only
+(`add -N`), print the diff and unstage (`reset`); nothing is committed. Read
+`core/include/os/{layout,upmix,binaural,limiter,chain}.h` with their `core/src/*.cpp`, the five
+`tests/m2_*.cpp`, the appended blocks at the end of `CMakeLists.txt`, and the new `--layout 7.1`
+path in `tools/hrtf-convert.py`. Nothing under `apo/`, `installer/`, `app/` or `.github/` changed.
+The residuals the review weighed are the WP12 bullets under "Open defects and known risks".
 
 **Remediation of the independent review ([`docs/REVIEW-2026-12-04.md`](REVIEW-2026-12-04.md)).**
 Read that review first; finding IDs below (A24, I1, U3, ...) are its IDs. First command (the
@@ -472,6 +688,7 @@ Answered by the owner in the session of 2026-12-04; audit IDs refer to
 | D7 | Backups on uninstall (R10) | **Delete everything**: restore, verify, then remove `%ProgramData%\LibreSpatial` including backups. A reinstall takes a fresh backup. | Byte-identical uninstall stands as the goal. Design consequence of R9 (not an owner choice): backups live in a folder writable only by administrators and SYSTEM; only `config.json` is user-writable. |
 | D8 | Product name | **LibreSpatial** (was OpenSpatial). Checked 2026-12-04: free on the owner's GitHub account (404), no GitHub repository of that name, no product of that name on the web (not a trademark search - unconfirmed). | Renamed everywhere live: code namespace `librespatial`, `LibreSpatialApo.dll`, `app/LibreSpatial.Updater*`, `%ProgramData%\LibreSpatial`, `HKLM\SOFTWARE\LibreSpatial`, env vars `LIBRESPATIAL_*`, all docs and skills. Unchanged on purpose: the APO CLSID `{7F3C1A52-…}`, the internal `os` prefix (`os_*` tests, `core/include/os`, `.oshr`), the CLI name `osupdate`. Dated records keep the old name: ledger rows 1-45, `docs/AUDIT-2026-12-04.md`, the history in `.plan-mode/plan.md`. |
 | D9 (open) | Update authenticity (review U4) | **Open.** `SHA256SUMS.txt` proves only that the package matches the file the same release published; the MSI and the updater are unsigned, so a party able to replace both the package and the digest passes every check. The owner decides between signing the MSI and the updater, publishing a detached signature verified against a pinned key, or accepting the risk explicitly. | Nothing is implemented for U4. The release keeps publishing `SHA256SUMS.txt`; WP7 step 2 must not present the hand-off as authenticity. |
+| D10 (settled 2026-12-04) | Added latency of the wired M2 chain: one 128-frame re-blocking adapter plus the chain's 64-frame limiter look-ahead is **192 frames (4.0 ms)** at 48 kHz, above the 128-frame budget frozen in `SPEC.md:137-140` and `docs/ARCHITECTURE.md:110`. The adapter cannot be smaller: after T received frames only 128*floor(T/128) output frames exist, so a fixed delay for an arbitrary `u32ValidFrameCount` must be at least 127 frames and block-aligned, i.e. 128. | **Settled 2026-12-04: (a).** The owner's answer: "Amend budget to 192". The budget is now 192 frames (4.0 ms) at 48 kHz in `SPEC.md` section 3 and section 8, `docs/EVALUATION.md` O2 (with the recorded reason) and `docs/ARCHITECTURE.md` section 5 (row 359). Options were: (a) amend the budget to 192 frames / 4.0 ms at 48 kHz with the reason recorded in `SPEC.md` section 3 and `docs/ARCHITECTURE.md` section 5, or (b) shrink the chain block to 64 frames in `core/` (a separate package: upmix, binaural and limiter all move to a 64-frame block) to land at 64 + 64 = 128. | WP13 implements (a)'s behaviour: `GetLatency` reports 192 frames (40000 hns at 48 kHz, 43537 at 44.1 kHz, 20000 at 96 kHz, 10000 at 192 kHz) plus the child's latency. WP13 itself did not edit `SPEC.md` or `docs/ARCHITECTURE.md`; after the owner's answer the reviewing agent amended them (row 359), so WP13 meets the budget. |
 
 ## Work packages
 
@@ -493,7 +710,25 @@ each package are in audit section 5.
 | WP9 | APO review fixes: A24, A17, R46, A15 (`apo/`, `tests/`, `CMakeLists.txt`) | governance-lead, 2026-12-04 | **done offline 2026-12-04** - A24, A17, R46, A15 fixed test-first (rows 95-135); D-WP9-1 (the smoke test wrote the live log after R46 removed the hook) fixed with `tests/live_log_check.py` + a `ProgramData` override (rows 153-161); clean rebuild 0 warnings, ctest 10/10, gates clean (101 files at close); **acceptance review: pass** |
 | WP10 | installer + MSI criticals: I1-I9, U1, U2 (`installer/`, `tests/installer_check.ps1`) | governance-lead, 2026-12-04 | **done offline 2026-12-04** - I1-I9, U1, U2 fixed test-first (rows 136-177); review found two MSI build blockers, a guard rollback defect and two unrequired build inputs, all fixed with executed checks (rows 194-201); installer check **221 checks**, gates clean (104 files at the re-check), MSI **217088 bytes**, `wix msi validate` exit 0; **acceptance review: pass** |
 | WP11 | release + updater: U3, U5, U6, tag injection (`.github/workflows/`, `app/`, `tools/sbom.py`) | governance-lead, 2026-12-04 | **done offline 2026-12-04** - U3, U5, U6 and the tag injection fixed test-first (rows 182-193): `tests/release_check.py` 22 checks, updater self-test **52/52**, tray **55/55**, installer **221 checks**, ctest 10/10, gates clean 104 files; U4 is open owner question D9; F-WP11-1 (the stage step looked for the tag name while `build.ps1` writes the encoded name) fixed test-first (rows 213-219); **acceptance review: pass** |
-| WP12 | M2 binaural engine in `core/`, offline: layout detect from mask/count, 2.0 -> virtual 7.1 upmix, partitioned overlap-save binaural renderer, true-peak limiter, one processing chain with a bit-exact bypass (`core/`, `tests/` new C++ tests, `CMakeLists.txt` append, `tools/hrtf-convert.py`) | captain + executor, 2026-12-04 | **in progress 2026-12-04** - test-first plan approved; baseline proof is row 240 |
+| WP12 | M2 binaural engine in `core/`, offline: layout detect from mask/count, 2.0 -> virtual 7.1 upmix, partitioned overlap-save binaural renderer, true-peak limiter, one processing chain with a bit-exact bypass (`core/`, `tests/` new C++ tests, `CMakeLists.txt` append, `tools/hrtf-convert.py`) | captain + executor, 2026-12-04 | **ready for review 2026-12-04** - built test-first, every step with its failing row and its
+passing row (rows 248-275): layout from mask/count, upmix, binaural, limiter, chain with a
+bit-exact bypass; ctest **15/15**, gates clean over 118 files; diff at
+`%TEMP%\librespatial-wp12.diff`. **Review 2026-12-04 (second agent): revise, five defects fixed
+test-first** (rows 284-292): R1 a set with no position below the head was refused (the LFE
+direction was searched), R2 native 7.1 LFE was dropped, R3 the common lag mixed two thresholds,
+R4 leaving bypass replayed stale delay lines (0.717 peak), R5 SOFA azimuths were not converted
+(+ left vs + right). 153 checks, ctest 15/15, gates clean. **Second pass 2026-12-04: R1-R9 all
+closed test-first** (rows 295-315): R1-R4 accepted on the evidence (R2 = LFE through the centre pair
+at unity, residual recorded), R5 confirmed against the SOFA 0.6 azimuth table (row 314), R6 the KEMAR
+path is binaural again - right(a) = left((360 - a) mod 360) with one joint onset over the pair
+(rows 300-302, +-20 samples of ITD at +-90 deg), R7 the limiter ramps its gain over 56 of its 64
+frames because the true-peak kernel looks 8 samples back (largest per-sample gain change 0.026495 ->
+0.000776, rows 304-307), R8 the standard was opened and quoted, R9 a mono endpoint gets the mean of
+the two ears (rows 310-311); `m2_chain` 38 and `m2_limiter` 18 checks (the other three unchanged at
+32/49/20, row 297), ctest 15/15, gates clean over 118 files. **Independent acceptance of this second
+diff is outstanding** - the reviewer also wrote it; the original author should re-read the diff
+before this row says done |
+| WP13 | wire the M2 `ProcessingChain` into the APO, offline: `apo/include/`, `apo/src/`, new `tests/` files, a `CMakeLists.txt` append, and `core/` only for the built-in procedural HRIR set (nothing under `installer/`, `app/` or `.github/`) | second agent, 2026-12-04 | **claimed 2026-12-04**; the contract was read before any code and is quoted here. RT rules `docs/ARCHITECTURE.md:47-51`: "`LockForProcess` is the only place that may allocate, load files, or fail. On failure it must still leave the *previous* configuration usable." "`APOProcess` must not: allocate, free, lock, log to disk, call COM, or throw." Failure ladder `docs/ARCHITECTURE.md:52-56`: "1. Missing/corrupt `.oshr` -> run with the built-in procedural HRTF (no file needed)." "3. Any RT failure -> whole APO becomes a pass-through memcpy for the rest of the stream, and a single throttled line is written to `logs\apo.log` from the deferred (non-RT) logger." Child order `docs/ARCHITECTURE.md:90-91`: "It hands the child the same format, and runs **our stage first, then the displaced effect** on our output ... (when bypass is on, only our stage is skipped)." Latency `docs/ARCHITECTURE.md:112-113`: "we report algorithmic latency, not the driver's", measured against `SPEC.md:137-140` "bit-exact bypass; **added algorithmic latency <= 128 frames (2.67 ms) @ 48 kHz**" and `SPEC.md:215`. M2 scope `SPEC.md:285-286`: "**M2 - Binaural MVP (4 wk):** layout detect + convolution + procedural/SADIE/KEMAR, 7.1->binaural, stereo upmix, limiter; section 8 automated checks." Data layout `docs/ARCHITECTURE.md:137-142`: "`hrtf\procedural-48000.oshr  # generated on first run, always present`", and audiodg is LocalService so no `C:\Users\*` path may appear. Default behaviour `docs/PLATFORM.md:165` (`bypass` default `false`) and `docs/PLATFORM.md:167-171`: "**What `bypass` means (R25).** `false`: our stage runs, then the displaced effect. ... A fresh install starts enabled (`bypass: false`), the same as the APO's own default when the file is missing or unreadable." The default is therefore fixed by the contract and WP13 does not decide it; the one new owner question is **D10** (latency budget). Acceptance: clean rebuild 0 warnings, ctest (new N), both gates, every new test 200 times and once under the address sanitizer. State: **offline implementation complete 2026-12-04; reviewed 2026-12-04 by the other agent, accepted after fixes WP13-R1 (per-rate latency) and WP13-R2 (HRIR set in the log), rows 350-358; D10 settled 2026-12-04 (192 frames, row 359); done once the author re-reads that fix diff**. Rows 331-349: ctest 23/23, clean rebuild 0 warnings, the 12 affected tests 2400/2400 runs and once under the address sanitizer with 0 reports, both gates clean over 125 files; added latency 192 frames (D10); nothing committed and no live step. The author wrote and self-reviewed this diff, so the row stays open until the other agent accepts it (AGENTS.md 4.5). |
 | LIVE | the machine (elevation, registry, `audiosrv`) | - | free; machine at baseline (row 37) |
 
 ### Defects fixed in the 2026-12-04 plan review (all offline-verified, none yet live)
@@ -516,6 +751,17 @@ each package are in audit section 5.
   removes `HKLM\SOFTWARE\LibreSpatial` when empty.
 
 ## Open defects and known risks
+
+- **WP13 review, open (not fixed, outside WP13's scope).**
+  - `core/src/oshr.cpp:43` opens the `.oshr` with `std::fopen(path.c_str())`, which Windows reads in
+    the ANSI code page, while the APO passes a UTF-8 path. A `%ProgramData%` with non-ASCII
+    characters would make every set unreadable; the stage then runs on the built-in set and, since
+    row 354, the log says so. Fix in `core/` with `_wfopen` on a widened path, test-first.
+  - Doc drift: `docs/PLATFORM.md:201` says the APO reads `%ProgramData%\LibreSpatial\config.json`;
+    `ConfigPath()` in `apo/src/chain_apo.cpp` already appends `config\config.json`. WP8 owns the table.
+  - Untested path: an engine block larger than the lock-time capacity (2048 frames with the
+    default child buffer) skips the stage and resets it; no test sends 2049 frames.
+  - No ctest entry runs under the address sanitizer (also listed under WP12's residuals).
 
 - **Fixed 2026-12-04: Windows PowerShell 5.1 started from PowerShell 7 inherited its
   `PSModulePath`** and failed on the first `Get-Acl`/`Set-Acl` (rows 236-246). The ctest
@@ -545,20 +791,91 @@ each package are in audit section 5.
   `-EndpointGuid` or `TARGET_ENDPOINT`.
 - `PurgeData` (3480) deletes `%ProgramData%\LibreSpatial` before `RemoveFiles`, which is safe
   only because ProgramData is not MSI-managed; keep that in mind if files ever move there.
-- `APOProcess` still `memmove`s and runs an identity local stage; the DSP arrives with M2.
+- `APOProcess` still `memmove`s and runs an identity local stage. The M2 engine exists but the
+  APO does not call it: wiring `ProcessingChain` into `APOProcess` and proving it inside `audiodg`
+  is the next package, and it needs the live machine (WP7 territory).
 - `kChildBufferFrames` is a fixed 2048-frame cap: a block larger than that skips the child with no
   flag and no log line (WP9 review residual risk 3). The engine's period is ~480 frames, so no
-  current path reaches the cap; decide in M2 whether the cap becomes a reallocation at lock.
+  current path reaches the cap; the M2 engine does not change `APOProcess`, so the decision is
+  still open (WP12 did not touch `apo/`).
+- **WP12 residuals** (offline only, for the reviewer): (1) the upmixer's surround decorrelation is
+  a fixed all-pass plus a 15/17 ms delay - it decorrelates and stays magnitude-flat, but nothing
+  here measures perceptual envelopment, and `Ls`/`Rs` carry the side signal itself while `BL`/`BR`
+  are 0.707 of the opposite pair; (2) the renderer takes the nearest measured direction and
+  refuses a set whose nearest is further than 45 deg, so a set that does not sample
+  0/+/-30/+/-90/+/-135 deg degrades to nearest neighbour instead of the bilinear interpolation
+  SPEC section 4 calls for (not implemented); (3) the limiter's true-peak detector is a 16-tap,
+  4-phase windowed sinc, flat to 0.0002 dB at 1 kHz and -0.004 dB at 12 kHz, so a peak between
+  the four phases can sit a few hundredths of a dB above the ceiling; (4) `ProcessingChain`
+  renders mono, stereo and 7.1 only and refuses quad/5.1 with an error string - that is the M2
+  scope of SPEC section 10, not a silent fallback; (5) all 147 checks use procedural HRIRs, so
+  nothing in them says anything about a measured HRTF set (SPEC section 8 disqualifies KEMAR as a
+  numerical reference anyway). Review 2026-12-04: R1-R4 added six checks (153); the second pass closed R6-R9 (rows 295-315,
+  `m2_chain` 38, `m2_limiter` 18) and added two findings of its own, both now part of the design:
+  a mono endpoint is the **mean** of the two ears (6 dB below either ear on centre content, and the
+  fold-down cannot be undone downstream), and the limiter's ramp is **56 frames, not 64**, because
+  its true-peak kernel is centred 8 samples back - an implementation constant, not a latency change
+  (the 64-frame latency check is untouched). The unity-gain LFE was challenged in the second pass
+  and kept: it is a linear map of the bed and the coherent LFE+FC sum is absorbed by the limiter,
+  while the residual (no +10 dB LFE calibration, no 80 Hz low-pass) stays recorded here.
+  Acceptance audit (rows 317-323): the `m2_chain` fixture wrote past its 64-tap ears (fixed, 128
+  taps + `static_assert`). Residuals still open: the limiter's ramp is exact for a peak the kernel
+  places 8 samples back, but the 4x phases reach 8.75 samples back, so a peak between two samples
+  can get up to 1/56 of its reduction late (unmeasured, same order as residual 3); no test runs
+  under the sanitizer in ctest, so a buffer overrun in a test fixture is only caught by luck.
 - `-Action Restore` leaves `%ProgramData%\LibreSpatial\config\config.json` in place on
   purpose (tray settings); the MSI is what removes the directory.
-- One local commit on `main`, not pushed (row 230). Before any push or later commit, run both
-  gates again.
+- `main` holds 6 commits and matches `origin/main` (row 292); the WP12 work and its review fixes
+  are uncommitted. Before any later commit or push, run both gates again.
 - The live steps need this machine: elevation, and an active endpoint whose slot already holds
   an effect (`{<test-endpoint>}` = the test display). Build, gates, MSI and the release workflow are
   portable.
 
+### Not verified (WP13 - only the live WP7 run can prove these)
+
+- **The engine loading and running the chain.** Every check above drives the APO through its COM
+  interfaces in a test process. `audiodg`'s own host, its thread priority and its `APOProcess`
+  cadence are unproven, and the 192-frame figure is arithmetic, not a measurement.
+- **Real endpoint formats.** The tests use synthetic `WAVEFORMATEXTENSIBLE` and float32 buffers. A
+  device that negotiates packed 16/24-bit, a rate the procedural set has not been asked for, or a
+  channel mask the layout detector has not seen is untested; the fallback is the designed answer,
+  but no real hardware has exercised it.
+- **The audible result.** Nothing has been heard. No check says the binaural image is correct, that
+  the upmix is plausible or that the limiter is inaudible; the offline tests prove bounded,
+  bit-exact and allocation-free behaviour only.
+- **The bypass switch on a live install.** `config.json` handling is tested through the file system,
+  not against an `audiodg` whose `LocalService` account reads `%ProgramData%`, and the stage-state
+  line has never been read out of `logs\apo.log` written by the engine.
+- **CPU cost.** `SPEC.md:137-140` allows 3 % of one core; nothing was measured inside the real host.
+- **The child chain under the engine.** `os_chain_host`, `os_chain_inplace` and `os_chain_flags`
+  prove the contract with a mock child; the real displaced effect, its latency and buffer sharing
+  are unproven.
+- **D10 (settled 2026-12-04, budget 192 frames).** The 192 frames are arithmetic plus the offline
+  `os_m2_adapter` measurement; the latency the engine actually sees has not been measured live.
+
 ## Environment quirks that cost time last time
 
+- Git Bash rewrites MSVC flags such as `/O2` into `C:/Program Files/Git/O2` when they are passed
+  to `cmake -D...`; run a sanitizer configure from PowerShell. MSVC's `/fsanitize=address` also
+  fails the compiler check in the Debug try-compile (`/RTC1`), so pass
+  `-DCMAKE_TRY_COMPILE_CONFIGURATION=Release`, and put the `clang_rt.asan_dynamic-x86_64.dll`
+  folder of the MSVC toolset on `PATH` before running the exe.
+- A test that passes once is not stable: `os_m2_chain` passed ctest in rows 296-312 while 1 run in
+  3 failed (row 318). Loop a new test (e.g. 200 runs) before recording it green.
+
+- `std::system` is `cmd /c`: a command line that begins with a quoted program path loses its quotes
+  and its arguments get mangled ("The filename, directory name, or volume label syntax is
+  incorrect."), which reads like a broken tool. Spawn with `_spawnv` (plus `<process.h>`) and an
+  argv array instead.
+- Ten `*.log` files at the repository root made `tools/forbidden_terms.py` report 33 findings: the
+  checkout path itself contains a string the gate forbids, so every captured build line trips it.
+  Write captured logs outside the tree (`%TEMP%`).
+- The sanitizer build needs `/DEBUG` on the **shared** linker too
+  (`-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/DEBUG /INCREMENTAL:NO`), or every DLL links with
+  `LNK4302` and reports carry no symbols; `-DBUILD_APO=ON` is required or none of the APO
+  targets exist.
+- `build-apo/test/Release/LibreSpatialApo.dll` is the test tree's APO; the shipped one is
+  `build-apo/Release/`. Loading the wrong name prints `LoadLibrary 0x7E`.
 - `pwsh` is not installed; use `powershell` (5.1) for every `.ps1`.
 - Elevated runners start with `Start-Process powershell -Verb RunAs -Wait -ArgumentList …`;
   whether a UAC dialog appears depends on the machine's UAC settings.
@@ -577,6 +894,11 @@ each package are in audit section 5.
   `build-apo\test-logs\apo.log`; filter the live log by `audiodg.exe`'s PID anyway.
 - `git` refuses every command here with "dubious ownership" (the folder's owner SID differs
   from the current user). Do not change global git config without the owner; read files directly.
+- `m2test::check(bool ok, const char* name, double measured, double limit)` takes the condition
+  first: passing a raw `double` compiles and always passes, which faked six checks once. Write
+  `check(a == b, ...)`, never `check(static_cast<double>(x), ...)`.
+- `tools/hrtf-convert.py`'s `align_onset` returns a new list instead of mutating its argument; a
+  gate that ignores the return value reads the unaligned data and looks like a passing check.
 - The engine loads the effect only while a stream plays **to that endpoint**; three endpoints are
   active and the default is not the test display, so always pass `--endpoint` to `os_loopback.exe` and run
   `tasklist /m` elevated during the stream (rows 31-33).

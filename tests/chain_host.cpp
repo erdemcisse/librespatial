@@ -17,6 +17,7 @@
 #include <objbase.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -33,7 +34,9 @@ using test_support::kSubtypePcm;
 
 constexpr CLSID kProductClsid = {
     0x7f3c1a52, 0x9b21, 0x4a11, {0x8e, 0x5e, 0x2c, 0x44, 0x91, 0x1d, 0x6a, 0xe0}};
-constexpr HNSTIME kLocalLatency = 13333;
+// WP13: 192 frames at 48 kHz - the 128-frame re-blocking delay plus the 64-frame limiter
+// look-ahead (owner decision D10).
+constexpr HNSTIME kLocalLatency = 40000;
 constexpr HNSTIME kMockLatency = 12345;
 int g_failures = 0;
 
@@ -69,13 +72,24 @@ int MarkerCount(const std::wstring& path, const char* needle) {
     return count;
 }
 
-// One APOProcess pass over a block of the given frame count; returns false when the child's
-// halving is visible on every sample of the expected width.
-bool ProcessBlock(IAudioProcessingObjectRT* rt, UINT32 frames) {
+// One APOProcess pass over a block of the given frame count. What the buffer must contain depends
+// on the mode: bypassed, the child's halving is visible on every sample; engaged, a block shorter
+// than the chain's 128 frames is the adapter's delay and comes out silent. The result reports
+// both, so each mode asserts exactly what it means.
+struct ProcessOutcome {
+    bool frames_ok = false;
+    bool all_half = true;
+    bool all_zero = true;
+    bool finite = true;
+    float peak = 0.0f;
+};
+
+ProcessOutcome ProcessBlock(IAudioProcessingObjectRT* rt, UINT32 frames) {
     static float src[1024];
     static float dst[1024];
     const UINT32 samples = frames * 2;
-    if (samples > 1024) return false;
+    ProcessOutcome out;
+    if (samples > 1024) return out;
     for (UINT32 i = 0; i < samples; ++i) {
         src[i] = 0.25f;
         dst[i] = -1.0f;
@@ -93,24 +107,32 @@ bool ProcessBlock(IAudioProcessingObjectRT* rt, UINT32 frames) {
     APO_CONNECTION_PROPERTY* process_outputs[1] = {&out_prop};
     rt->APOProcess(1, process_inputs, 1, process_outputs);
 
-    bool all_half = true;
+    out.frames_ok = out_prop.u32ValidFrameCount == frames;
     for (UINT32 i = 0; i < samples; ++i) {
-        if (dst[i] != 0.125f) all_half = false;
+        if (dst[i] != 0.125f) out.all_half = false;
+        if (dst[i] != 0.0f) out.all_zero = false;
+        if (!std::isfinite(dst[i])) out.finite = false;
+        const float magnitude = std::fabs(dst[i]);
+        if (magnitude > out.peak) out.peak = magnitude;
     }
-    return all_half && out_prop.u32ValidFrameCount == frames;
+    return out;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the checks already printed
     if (argc < 5) {
-        std::printf("usage: os_chain_host <osapo.dll> <mock.dll> <clsid> <marker>\n");
+        std::printf("usage: os_chain_host <osapo.dll> <mock.dll> <clsid> <marker> [engaged]\n");
         return 2;
     }
     const std::wstring apo_path = Widen(argv[1]);
     const std::wstring mock_path = Widen(argv[2]);
     const std::wstring child_clsid = Widen(argv[3]);
     const std::wstring marker_path = Widen(argv[4]);
+    // An extra word means "run with the local stage engaged". Without it the stage is bypassed,
+    // which keeps the historical assertions (child output, child latency only) meaningful.
+    const bool engaged = argc >= 6 && std::string(argv[5]) == "engaged";
 
     // The mock appends: a marker file left by an earlier run would make the exact counts below
     // meaningless, so start from nothing.
@@ -145,6 +167,11 @@ int main(int argc, char** argv) {
                   factory != nullptr,
               "factory created for the product CLSID");
     }
+
+    // The test build's bypass switch, the same state the tray toggle writes.
+    using SetBypassFn = int(__cdecl*)(void*, int);
+    auto set_bypass = reinterpret_cast<SetBypassFn>(GetProcAddress(module, "OsTestSetBypass"));
+    Check(set_bypass != nullptr, "the test DLL exports OsTestSetBypass");
 
     IAudioProcessingObject* apo = nullptr;
     IAudioProcessingObjectConfiguration* config = nullptr;
@@ -196,6 +223,8 @@ int main(int argc, char** argv) {
         init.APOInit.cbSize = sizeof(init);
         Check(SUCCEEDED(apo->Initialize(sizeof(init), reinterpret_cast<BYTE*>(&init))),
               "Initialize accepts a system-effects block");
+        // Before the first lock, so the pre-lock latency check above stays the nominal value.
+        if (!engaged && set_bypass != nullptr) set_bypass(apo, 1);
     }
 
     // The endpoint mix format as audiodg reports it: EXTENSIBLE, float subformat.
@@ -258,20 +287,37 @@ int main(int argc, char** argv) {
         Check(SUCCEEDED(config->LockForProcess(1, inputs, 1, outputs)), "LockForProcess ok");
 
         HNSTIME latency = 0;
+        const HNSTIME expected = engaged ? (kLocalLatency + kMockLatency) : kMockLatency;
         if (apo != nullptr) {
-            Check(SUCCEEDED(apo->GetLatency(&latency)) &&
-                      latency == kLocalLatency + kMockLatency,
-                  "child latency added to the reported latency");
+            Check(SUCCEEDED(apo->GetLatency(&latency)) && latency == expected,
+                  engaged ? "stage and child latency added to the reported latency"
+                          : "child latency added to the reported latency");
             UINT32 channels = 0;
             Check(SUCCEEDED(apo->GetInputChannelCount(&channels)) && channels == 2,
                   "input channel count reported after lock");
         }
 
         if (rt != nullptr) {
-            Check(ProcessBlock(rt, 64), "child output reached the buffer (0.25 in, 0.125 out)");
-            // The engine's real period is 10 ms (480 frames at 48 kHz), larger than the block the
-            // local stage is sized for. The displaced effect must still run on such a block.
-            Check(ProcessBlock(rt, 480), "child also runs on an engine-sized 480-frame block");
+            if (engaged) {
+                // Shorter than the chain's block: the adapter emits its delay, so the block is
+                // silence. Longer: the chain renders through it and the child runs after.
+                const ProcessOutcome short_pass = ProcessBlock(rt, 64);
+                Check(short_pass.frames_ok && short_pass.all_zero,
+                      "stage engaged: a 64-frame block is the adapter's delay and is silent");
+                const ProcessOutcome long_pass = ProcessBlock(rt, 480);
+                Check(long_pass.frames_ok && !long_pass.all_zero && long_pass.finite &&
+                          long_pass.peak <= 1.0f,
+                      "stage engaged: the 480-frame engine block renders inside full scale");
+            } else {
+                const ProcessOutcome pass = ProcessBlock(rt, 64);
+                Check(pass.frames_ok && pass.all_half,
+                      "child output reached the buffer (0.25 in, 0.125 out)");
+                // The engine's real period is 10 ms (480 frames at 48 kHz). The displaced effect
+                // must still run on such a block.
+                const ProcessOutcome engine_pass = ProcessBlock(rt, 480);
+                Check(engine_pass.frames_ok && engine_pass.all_half,
+                      "child also runs on an engine-sized 480-frame block");
+            }
         }
 
         config->UnlockForProcess();
@@ -280,11 +326,15 @@ int main(int argc, char** argv) {
         // is what a device change or an engine restart looks like from here.
         Check(SUCCEEDED(config->LockForProcess(1, inputs, 1, outputs)), "LockForProcess ok (second cycle)");
         if (apo != nullptr) {
-            Check(SUCCEEDED(apo->GetLatency(&latency)) &&
-                      latency == kLocalLatency + kMockLatency,
-                  "child latency reported again after relock");
+            Check(SUCCEEDED(apo->GetLatency(&latency)) && latency == expected,
+                  "latency reported again after relock");
         }
-        if (rt != nullptr) Check(ProcessBlock(rt, 64), "child runs again after relock");
+        if (rt != nullptr) {
+            const ProcessOutcome again = ProcessBlock(rt, 64);
+            Check(again.frames_ok && (engaged ? again.all_zero : again.all_half),
+                  engaged ? "stage engaged: a fresh lock starts from the delay again"
+                          : "child runs again after relock");
+        }
         config->UnlockForProcess();
     }
 

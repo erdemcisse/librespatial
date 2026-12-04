@@ -105,9 +105,10 @@ Consequences:
 |---|---|---|
 | Convolution block | 0 added | overlap-save inside the block; verified by the harness ("impulse stays at source sample") |
 | HRIR onset | 0 | onset lag removed offline by `hrtf-convert` (KEMAR carries ~30 samples of it) |
+| Re-blocking adapter | 128 | the engine's period varies per call; one fixed 128-frame block turns it into the chain's block (`apo/include/reblock.h`) |
 | Limiter look-ahead | 64 | true-peak look-ahead, 4× oversampled |
 | EQ | 0 | minimum-phase biquads |
-| **Total algorithmic** | **64** (1.33 ms) | budget 128 |
+| **Total algorithmic** | **192** (4.0 ms) | budget 192 (owner decision D10, 2026-12-04; was 128) |
 
 The WASAPI period (typically 480 frames = 10 ms) dominates end-to-end latency; we report
 algorithmic latency, not the driver's.

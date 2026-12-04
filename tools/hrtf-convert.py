@@ -26,9 +26,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import shutil
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -171,7 +174,12 @@ def load_kemar(directory: Path, rate: int):
     files = sorted(directory.glob("*.dat"))
     if not files:
         raise SystemExit(f"no .dat files in {directory}")
-    positions = []
+    # KEMAR measures one ear per file, so a binaural position is built from two files of the
+    # same ear: the data set's documentation gives the left ear at azimuth a and the right ear
+    # at 360 - a (0 deg elevation: left ``L0e045a.dat'', right ``L0e315a.dat'' for a source 45
+    # deg to the right). File-name azimuths count degrees to the right of the head, the same
+    # sign as the container, so only the mirror is applied - an ear is never duplicated.
+    measured = {}
     for f in files:
         m = KEMAR_NAME.search(f.name)
         if not m:
@@ -180,17 +188,42 @@ def load_kemar(directory: Path, rate: int):
         if len(values) != 512:
             print(f"  skip {f.name}: {len(values)} taps", file=sys.stderr)
             continue
-        lag = find_onset(values, 1, len(values))
-        values = align_onset(values, 1, len(values), lag)
-        values = lanczos_resample(values, 44100, rate)
-        # KEMAR is a single-ear measurement: the set is used as the left ear and mirrored
-        # at render time, which is why the container still has two channels here.
-        hrirs = values + values
-        hrirs = normalise_level(hrirs, CHANNELS, len(values))
-        positions.append({"azimuth": float(m.group("az")), "elevation": float(m.group("el")), "hrirs": hrirs})
+        elevation = int(m.group("el"))
+        azimuth = int(m.group("az")) % 360
+        measured[(elevation, azimuth)] = lanczos_resample(values, 44100, rate)
+    if not measured:
+        raise SystemExit("no usable KEMAR files")
+    positions = []
+    unpaired = 0
+    for (elevation, azimuth), left in sorted(measured.items()):
+        right = measured.get((elevation, (360 - azimuth) % 360))
+        if right is None:
+            unpaired += 1
+            continue
+        pair = left + right
+        # One onset for both ears, as the renderer does it: the common measurement delay is
+        # removed, the interaural time difference the two files carry stays.
+        lag = find_onset(pair, CHANNELS, len(left))
+        pair = align_onset(pair, CHANNELS, len(left), lag)
+        positions.append({
+            "azimuth": float(azimuth if azimuth <= 180 else azimuth - 360),
+            "elevation": float(elevation),
+            "hrirs": normalise_level(pair, CHANNELS, len(left)),
+        })
+    if unpaired:
+        print(f"  {unpaired} KEMAR position(s) dropped: no mirrored file at 360-a", file=sys.stderr)
     if not positions:
         raise SystemExit("no usable KEMAR files")
     return positions, len(positions[0]["hrirs"]) // CHANNELS, {"onset_lag_removed": True}
+
+
+def sofa_azimuth_to_oshr(azimuth_deg: float) -> float:
+    """SOFA SourcePosition azimuth (counter-clockwise, + is left) -> container (+ is right).
+
+    The result lies in (-180, 180]; 180 (straight behind) stays 180.
+    """
+    wrapped = (float(azimuth_deg) + 180.0) % 360.0 - 180.0   # [-180, 180), + is left
+    return 180.0 if wrapped == -180.0 else 0.0 - wrapped
 
 
 def load_sofa(path: Path, rate: int):
@@ -214,11 +247,52 @@ def load_sofa(path: Path, rate: int):
         left = lanczos_resample([float(v) for v in taps[:, 0]], rate_in, rate)
         right = lanczos_resample([float(v) for v in taps[:, 1]], rate_in, rate)
         hrirs = align_onset(left + right, CHANNELS, len(left), find_onset(left + right, CHANNELS, len(left)))
-        out.append({"azimuth": float(positions[i][0]), "elevation": float(positions[i][1]),
+        out.append({"azimuth": sofa_azimuth_to_oshr(positions[i][0]), "elevation": float(positions[i][1]),
                     "hrirs": normalise_level(hrirs, CHANNELS, len(left))})
     if not out:
         raise SystemExit("no positions in SOFA file")
     return out, len(out[0]["hrirs"]) // CHANNELS, {"source_rate": rate_in}
+
+
+# Procedural HRIR set for --emit: Woodworth's spherical-head delay, a 6 dB shadow and one
+# reflection. No measured data, so it is Apache-2.0 and can be regenerated anywhere; the
+# C++ tests use the same maths so a container written here is checked against fixed
+# numbers, not against whatever this script computed last.
+HEAD_RADIUS_M = 0.0875
+SPEED_OF_SOUND = 343.0
+MEASUREMENT_LAG = 30      # samples of common leading delay, as a real measurement has
+EMIT_TAPS = 128
+EMIT_LAYOUT_71 = [("FL", -30.0), ("FR", 30.0), ("FC", 0.0), ("BL", -135.0),
+                  ("BR", 135.0), ("SL", -90.0), ("SR", 90.0)]
+
+
+def woodworth_itd_samples(azimuth_deg: float, rate: int) -> int:
+    """Magnitude of the interaural time difference, in samples (0 at front, max at 90)."""
+    theta = min(abs(azimuth_deg), 90.0) * math.pi / 180.0
+    return int(round((HEAD_RADIUS_M / SPEED_OF_SOUND) * (theta + math.sin(theta)) * rate))
+
+
+def synthetic_hrir(azimuth_deg: float, rate: int):
+    """Interleaved [left, right] HRIR for one direction, with the measurement lag in."""
+    itd = woodworth_itd_samples(azimuth_deg, rate)
+    left = [0.0] * EMIT_TAPS
+    right = [0.0] * EMIT_TAPS
+    near_is_left = azimuth_deg <= 0.0
+    for ear, near in ((left, near_is_left), (right, not near_is_left)):
+        lag = MEASUREMENT_LAG if near else MEASUREMENT_LAG + itd
+        gain = 1.0 if near else 0.5          # 6 dB head shadow on the far ear
+        ear[lag] += gain
+        ear[lag + 24] += 0.25 * gain         # one reflection half a millisecond later
+    return left + right
+
+
+def emit_positions(layout: str, rate: int):
+    """Positions written by --emit. Stereo keeps the original five-direction set."""
+    if layout == "7.1":
+        return [{"azimuth": az, "elevation": 0.0, "hrirs": synthetic_hrir(az, rate)}
+                for _, az in EMIT_LAYOUT_71]
+    return [{"azimuth": float(i * 45 - 90), "elevation": 0.0,
+             "hrirs": [float(((i + j) % 5) - 2) * 0.05 for j in range(2 * 64)]} for i in range(5)]
 
 
 def selftest() -> int:
@@ -262,6 +336,60 @@ def selftest() -> int:
         gate(False, "corruption: rejected", "ACCEPTED (bug)")
     except SystemExit as exc:
         gate("checksum" in str(exc), "corruption: rejected", str(exc))
+    # --emit --layout 7.1: procedural set, Woodworth delay, onset alignment
+    seven = [{"azimuth": az, "elevation": 0.0, "hrirs": synthetic_hrir(az, 48000)}
+             for _, az in EMIT_LAYOUT_71]
+    gate(len(seven) == 7, "emit 7.1: seven speaker directions", len(seven))
+    azimuths = [p["azimuth"] for p in seven]
+    gate(azimuths == [-30.0, 30.0, 0.0, -135.0, 135.0, -90.0, 90.0], "emit 7.1: azimuths", azimuths)
+    gate(woodworth_itd_samples(90.0, 48000) == 31, "woodworth: 90 deg is 31 samples",
+         woodworth_itd_samples(90.0, 48000))
+    gate(woodworth_itd_samples(30.0, 48000) == 13, "woodworth: 30 deg is 13 samples",
+         woodworth_itd_samples(30.0, 48000))
+    sl = list(seven[5]["hrirs"])
+    near_lag = find_onset(sl[:EMIT_TAPS], 1, EMIT_TAPS)
+    gate(near_lag == MEASUREMENT_LAG, "emit 7.1: the file carries the measurement lag", near_lag)
+    far_lag = find_onset(sl[EMIT_TAPS:], 1, EMIT_TAPS)
+    gate(far_lag - near_lag == 31, "emit 7.1: the ITD is in the file", far_lag - near_lag)
+    sl = align_onset(sl, 2, EMIT_TAPS, near_lag)
+    gate(find_onset(sl[:EMIT_TAPS], 1, EMIT_TAPS) == 0, "emit 7.1: align_onset removes the lag",
+         find_onset(sl[:EMIT_TAPS], 1, EMIT_TAPS))
+    gate(find_onset(sl[EMIT_TAPS:], 1, EMIT_TAPS) == 31, "emit 7.1: align_onset keeps the ITD",
+         find_onset(sl[EMIT_TAPS:], 1, EMIT_TAPS))
+    # Review R5: SOFA positions are counter-clockwise (+ is left, 0..360); the container
+    # says + is right, 0 is front. The loader must convert, or a measured set renders mirrored.
+    for sofa_az, want in ((0.0, 0.0), (30.0, -30.0), (90.0, -90.0), (270.0, 90.0),
+                          (330.0, 30.0), (180.0, 180.0), (-30.0, 30.0)):
+        got = sofa_azimuth_to_oshr(sofa_az)
+        gate(got == want, f"sofa azimuth {sofa_az} -> container {want}", got)
+    # Review R6: the KEMAR path must mirror one ear into the other. A single-ear file at
+    # +90 deg carries the far-ear delay and the one at -90 deg the near-ear delay, so a pair
+    # built from the documented identity (left at a, right at 360-a of the same ear) has a
+    # real ITD; duplicating one aligned ear makes every direction diotic.
+    kemar = Path(tempfile.mkdtemp(prefix="kemar-selftest-"))
+    for name, lag in (("elev0az90.dat", 50), ("elev0az0.dat", 40), ("elev0az270.dat", 30)):
+        (kemar / name).write_text("\n".join("1.0" if i == lag else "0.0" for i in range(512)))
+    try:
+        kemar_positions, kemar_taps, _ = load_kemar(kemar, 44100)
+    finally:
+        shutil.rmtree(kemar, ignore_errors=True)
+    by_az = {round(p["azimuth"]): p for p in kemar_positions}
+
+    def kemar_ear(p, ear):
+        return p["hrirs"][ear * kemar_taps : (ear + 1) * kemar_taps]
+
+    def kemar_itd(p):
+        return find_onset(kemar_ear(p, 0), 1, kemar_taps) - find_onset(kemar_ear(p, 1), 1, kemar_taps)
+
+    sides = [by_az[k] for k in (90, -90) if k in by_az]
+    gate(len(sides) == 2 and all(kemar_ear(p, 0) != kemar_ear(p, 1) for p in sides),
+         "kemar: the pair at +-90 deg is not one ear duplicated", len(sides))
+    gate(0 in by_az and kemar_itd(by_az[0]) == 0, "kemar: the front pair is symmetric",
+         kemar_itd(by_az[0]) if 0 in by_az else "missing")
+    gate(90 in by_az and kemar_itd(by_az[90]) >= 10, "kemar: +90 deg left ear arrives later",
+         kemar_itd(by_az[90]) if 90 in by_az else "missing")
+    gate(-90 in by_az and kemar_itd(by_az[-90]) <= -10, "kemar: -90 deg left ear arrives earlier",
+         kemar_itd(by_az[-90]) if -90 in by_az else "missing")
     tmp.unlink()
     print("== selftest", "passed" if ok else "FAILED", "==")
     return 0 if ok else 1
@@ -279,17 +407,20 @@ def main(argv) -> int:
     ap.add_argument("--attribution", default="")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--emit", help="write a synthetic set to this path and exit (interop check)")
+    ap.add_argument("--layout", choices=["stereo", "7.1"], default="stereo",
+                    help="direction set for --emit: five front arcs, or the seven 7.1 speakers")
     ap.add_argument("--verify")
     args = ap.parse_args(argv)
 
     if args.selftest:
         return selftest()
     if args.emit:
-        positions = [{"azimuth": float(i * 45 - 90), "elevation": 0.0,
-                      "hrirs": [float(((i + j) % 5) - 2) * 0.05 for j in range(2 * 64)]} for i in range(5)]
-        write_oshr(Path(args.emit), sample_rate=48000, positions=positions,
-                   metadata={"name": "interop", "licence": "Apache-2.0", "author": "hrtf-convert --emit"})
-        print(f"wrote {args.emit} for the C++ reader")
+        positions = emit_positions(args.layout, args.rate)
+        write_oshr(Path(args.emit), sample_rate=args.rate, positions=positions,
+                   metadata={"name": f"procedural-{args.layout}", "licence": "Apache-2.0",
+                             "author": "hrtf-convert --emit",
+                             "method": "Woodworth ITD, 6 dB shadow, one reflection"})
+        print(f"wrote {args.emit}: {len(positions)} positions at {args.rate} Hz")
         return 0
     if args.verify:
         target = Path(args.verify)

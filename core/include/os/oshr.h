@@ -52,8 +52,9 @@ bool read_oshr(const std::string& path, OshrSet* out, std::string* error);
 // latency budget on silence.
 usize find_onset(const f32* hrirs, usize channels, usize ir_len, f32 threshold = 0.05f);
 
-// Removes `lag` samples of leading delay and renormalises so the DC-to-Nyquist energy
-// stays constant. Returns false when the IR would be emptied.
+// Removes `lag` samples of leading delay from every channel and zero-fills the tail; the
+// level is not renormalised (energy before the onset is dropped). Returns false when the
+// IR would be emptied.
 bool align_onset(std::vector<f32>* hrirs, usize channels, usize ir_len, usize lag);
 
 }  // namespace os
