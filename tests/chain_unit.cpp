@@ -48,12 +48,12 @@ void TestNormalizeClsid() {
 void TestEndpointIdToKey() {
     std::wstring out;
     Check(librespatial::EndpointIdToKey(
-              L"{0.0.0.00000000}.{3fa7859d-d277-4958-af02-890e1d56132a}", &out), "endpoint ok");
-    ExpectText(out, L"{3fa7859d-d277-4958-af02-890e1d56132a}", "endpoint guid extracted");
+              L"{0.0.0.00000000}.{1f2e3d4c-5b6a-4789-8abc-def012345678}", &out), "endpoint ok");
+    ExpectText(out, L"{1f2e3d4c-5b6a-4789-8abc-def012345678}", "endpoint guid extracted");
 
     Check(librespatial::EndpointIdToKey(
-              L"{0.0.1.00000000}.{3fa7859d-d277-4958-af02-890e1d56132a}", &out), "endpoint capture");
-    ExpectText(out, L"{3fa7859d-d277-4958-af02-890e1d56132a}", "endpoint capture guid");
+              L"{0.0.1.00000000}.{1f2e3d4c-5b6a-4789-8abc-def012345678}", &out), "endpoint capture");
+    ExpectText(out, L"{1f2e3d4c-5b6a-4789-8abc-def012345678}", "endpoint capture guid");
 
     Check(!librespatial::EndpointIdToKey(L"Speakers", &out), "endpoint no prefix rejected");
     Check(!librespatial::EndpointIdToKey(nullptr, &out), "endpoint null rejected");

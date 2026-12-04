@@ -16,7 +16,7 @@ namespace librespatial {
 // Accepts lower case and a missing brace pair; rejects anything CLSIDFromString rejects.
 bool NormalizeClsidText(const wchar_t* text, std::wstring* normalized);
 
-// "{0.0.0.00000000}.{3fa7859d-d277-4958-af02-890e1d56132a}" -> "{3FA7859D-...}".
+// "{0.0.0.00000000}.{1f2e3d4c-5b6a-4789-8abc-def012345678}" -> "{1F2E3D4C-...}".
 // This is the MMDevices key name Install.ps1 stores the backup under.
 bool EndpointIdToKey(const wchar_t* device_id, std::wstring* key);
 
