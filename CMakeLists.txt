@@ -32,8 +32,12 @@ if(BUILD_TESTING)
 
   # Offline cover for the endpoint installer's helpers (no elevation, no registry writes).
   if(WIN32)
+    # Windows PowerShell 5.1 started from PowerShell 7 (the CI step shell) inherits its
+    # PSModulePath and loads the 7.x security module, whose type data collides with 5.1's
+    # ("member ... is already present") on the first Get-Acl. Unset it so 5.1 rebuilds its own.
     add_test(NAME os_installer_check
-             COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+             COMMAND ${CMAKE_COMMAND} -E env --unset=PSModulePath
+                     powershell -NoProfile -ExecutionPolicy Bypass
                      -File ${CMAKE_CURRENT_SOURCE_DIR}/tests/installer_check.ps1
                      ${CMAKE_CURRENT_SOURCE_DIR}/installer/Install.ps1)
   endif()

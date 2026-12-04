@@ -363,6 +363,9 @@ has not been pushed.
 | 235 | `cmake --build build-apo --config Release`; `ctest --test-dir build-apo -C Release`; `python tests/release_check.py`; both gates | 0 / 0 / 0 / 0 / 0 | 0 warning lines; `100% tests passed out of 10` (`os_chain_unit` with the synthetic GUID); 22 checks; clean 104 files / 0 finding(s) | 2026-12-04 |
 | 236 | `gh run list` / `gh run view 47353502030 --log-failed` | 0 | both CI runs failed in `build-and-test (windows-latest)`, step `Unit checks`: `os_installer_check` 2 failures (`folder acl applies a sid spec to a real folder`, `the product folders are created before any write (review I3)`), each with `Error in TypeData "System.Security.AccessControl.ObjectSecurity": The member ... is already present`; ubuntu, updater and hygiene jobs pass. Not reproduced here (no `pwsh` on this machine); suspected: Windows PowerShell 5.1 started from a `pwsh` step inherits its `PSModulePath`. **Open defect** | 2026-12-04 |
 | 237 | README badges (CI, licence, platform, .NET) added; GitHub description and topics set with `gh repo edit`; both gates | 0 / 0 | `clean (104 file(s) considered)` / `104 files scanned, 0 finding(s)` | 2026-12-04 |
+| 238 | `gh run view 47353502030 --log` | 0 | the Windows `Unit checks` step runs under `pwsh.EXE` (PowerShell 7); `os_installer_check` starts `powershell` (5.1) from it - cause confirmed for row 236 | 2026-12-04 |
+| 239 | red, local stand-in for the runner: a scratch `Microsoft.PowerShell.Security` module (5.1's own cmdlets plus a types file adding `ObjectSecurity.Owner`/`Path`) placed first on `PSModulePath`; `ctest --test-dir build-apo -C Release -R os_installer_check --output-on-failure` | 8 | the same two failures as CI, same `The member ... is already present` message, `installer check: 2 failure(s)` | 2026-12-04 |
+| 240 | after `CMakeLists.txt` wraps the test in `cmake -E env --unset=PSModulePath`: `cmake --build build-apo --config Release`; the same ctest with the stand-in path; full `ctest --test-dir build-apo -C Release` | 0 / 0 / 0 | no warning or error lines; `100% tests passed out of 1`; `100% tests passed out of 10` | 2026-12-04 |
 
 ## The task in progress
 
@@ -505,6 +508,13 @@ each package are in audit section 5.
   removes `HKLM\SOFTWARE\LibreSpatial` when empty.
 
 ## Open defects and known risks
+
+- **Windows PowerShell 5.1 started from PowerShell 7 inherits its `PSModulePath`** and fails on
+  the first `Get-Acl`/`Set-Acl` (rows 236-240). The test is fixed; `installer/Install.ps1` is
+  not: a user who runs `powershell -File installer\Install.ps1` from a PowerShell 7 window will
+  hit the same error in the ACL step. The MSI path (msiexec -> `[System64Folder]` powershell) is
+  not affected. Fix candidate for the installer owner: re-launch with `PSModulePath` unset, or
+  document running it from Windows PowerShell.
 
 - **Independent review 2026-12-04: [`docs/REVIEW-2026-12-04.md`](REVIEW-2026-12-04.md).**
   Offline evidence reproduces, but 7 critical items (MSI Apply throws under strict mode, 32-bit
