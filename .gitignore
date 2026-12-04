@@ -1,0 +1,51 @@
+# --- Local-only material: NEVER committed -------------------------------------
+# Private working notes, third-party binaries and databases. They must not enter
+# git history (see LICENSING.md, "clean-room rule").
+research/
+report.md
+bin/
+data/
+*.db
+*.db-journal
+*.db-wal
+*.dll
+*.exe
+*.winmd
+*.bin
+*.so
+*.dylib
+
+# --- Build output -------------------------------------------------------------
+build/
+build-*/
+out/
+obj/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.msi
+*.wixpdb
+*.sln
+*.vcxproj*
+!CMakeLists.txt
+.vs/
+
+# --- Generated data -----------------------------------------------------------
+*.oshr
+
+# --- Python -------------------------------------------------------------------
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# --- Editor / OS --------------------------------------------------------------
+.vscode/
+*.user
+Thumbs.db
+.DS_Store

@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!--
+  LibreSpatial installer dialogs (work package WP5).
+
+  Built with WiX 7.0.1, pinned in .config/dotnet-tools.json. WiX extensions used: NONE.
+
+  Three dialogs only, because the sequence in docs/INSTALL.md has exactly three UI moments:
+  consent (D5, verbatim text, Install disabled until ticked), progress, and the
+  "start LibreSpatial now" offer at the end (full UI only).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <Fragment>
+    <UI>
+
+      <!-- Error 1602 is the code the unsigned-consent custom action ends the install with (D5).
+           The row must exist for the type 19 custom action to reference it. -->
+      <Error Id="1602" Message="LibreSpatial was not installed: the unsigned audio effect needs your consent. Run Setup from the LibreSpatial tray, or pass ACCEPT_UNSIGNED=1 on the command line after reading docs/INSTALL.md." />
+
+      <!-- Step 2 of the fresh-install sequence: unsigned-effect consent (D5). Literal text
+           copied from docs/INSTALL.md; the checkbox writes ACCEPT_UNSIGNED=1, which is what
+           enables Install and what Install.ps1 records as ConsentUnsigned. -->
+      <Dialog Id="ConsentDlg" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial is an unsigned audio effect" />
+        <Control Id="Body1" Type="Text" X="15" Y="38" Width="340" Height="46" Transparent="yes" NoPrefix="yes"
+                 Text="To load it, Windows requires that the audio-effect signature check be disabled on this PC (DisableProtectedAudioDG = 1)." />
+        <Control Id="Body2" Type="Text" X="15" Y="88" Width="340" Height="46" Transparent="yes" NoPrefix="yes"
+                 Text="What this means: Windows will no longer verify the signature of *any* audio effect before loading it, and applications that require a protected audio path — some DRM-protected playback — may refuse to play through the affected output device." />
+        <Control Id="Body3" Type="Text" X="15" Y="138" Width="340" Height="46" Transparent="yes" NoPrefix="yes"
+                 Text="What this does not mean: it does not disable Windows security features elsewhere, and it does not let anyone install software without your action." />
+        <Control Id="Body4" Type="Text" X="15" Y="188" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="Uninstalling LibreSpatial puts this setting back to the value it had before." />
+        <Control Id="ChkConsent" Type="CheckBox" X="15" Y="210" Width="340" Height="18"
+                 Property="ACCEPT_UNSIGNED" CheckBoxValue="1"
+                 Text="I understand, install anyway" />
+        <Control Id="InstallBtn" Type="PushButton" X="236" Y="243" Width="56" Height="17"
+                 Text="Install" Default="yes"
+                 DisableCondition="ACCEPT_UNSIGNED&lt;&gt;1" EnableCondition="ACCEPT_UNSIGNED=1">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="CancelBtn" Type="PushButton" X="300" Y="243" Width="56" Height="17"
+                 Text="Cancel" Cancel="yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Step 3-6 run behind this: copy files, Apply, restart the audio service, Verify. -->
+      <Dialog Id="ProgressDlg" Width="370" Height="270" Title="Installing LibreSpatial" NoMinimize="yes" Modeless="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="Installing LibreSpatial" />
+        <Control Id="ActionText" Type="Text" X="15" Y="90" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="Please wait while Setup configures the audio effect." />
+        <Control Id="StatusLabel" Type="Text" X="15" Y="120" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="Status:" />
+        <Control Id="ProgressBar" Type="ProgressBar" X="15" Y="170" Width="340" Height="10" />
+        <Control Id="CancelBtn" Type="PushButton" X="300" Y="243" Width="56" Height="17"
+                 Text="Cancel" Cancel="yes">
+          <Publish Event="Cancel" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Step 7: start the tray in the signed-in user's session, never elevated. -->
+      <Dialog Id="FinishDlg" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial is installed" />
+        <Control Id="Body" Type="Text" X="15" Y="40" Width="340" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="The audio effect is active on the output device you chose. The tray icon controls the effect and its per-device settings." />
+        <Control Id="ChkStart" Type="CheckBox" X="15" Y="110" Width="340" Height="18"
+                 Property="START_TRAY" CheckBoxValue="1"
+                 Text="Start LibreSpatial now" />
+        <Control Id="FinishBtn" Type="PushButton" X="300" Y="243" Width="56" Height="17"
+                 Text="Finish" Default="yes">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <TextStyle Id="InstallerFont" FaceName="Segoe UI" Size="9" />
+
+      <!-- Where the sequence ends when it does not reach FinishDlg: a cancel, an error, or the
+           user exit that the unsigned-consent custom action produces (1602). Kept plain on
+           purpose; none of these dialogs does anything but end the install. -->
+      <Dialog Id="FatalError" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes" ErrorDialog="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial Setup ended because of an error" />
+        <Control Id="Body" Type="Text" X="15" Y="40" Width="340" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="Nothing was left half installed: every change this setup made has been rolled back. The effect, its record and the audio-effect setting are back to what they were before." />
+        <Control Id="ErrorText" Type="Text" X="15" Y="110" Width="340" Height="120" Transparent="yes" NoPrefix="yes"
+                 Text="[ErrorText]" />
+        <Control Id="OkBtn" Type="PushButton" X="300" Y="243" Width="56" Height="17" Text="OK" Default="yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="UserExit" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes" ErrorDialog="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial Setup was cancelled" />
+        <Control Id="Body" Type="Text" X="15" Y="40" Width="340" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial was not installed, and nothing on this PC was changed." />
+        <Control Id="OkBtn" Type="PushButton" X="300" Y="243" Width="56" Height="17" Text="OK" Default="yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="Exit" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes" ErrorDialog="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial Setup" />
+        <Control Id="Body" Type="Text" X="15" Y="40" Width="340" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="Setup did not finish." />
+        <Control Id="OkBtn" Type="PushButton" X="300" Y="243" Width="56" Height="17" Text="OK" Default="yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- Required by ICE20 for the error path. The runtime is checked by a launch condition, so
+           this dialog is only ever a last resort. -->
+      <Dialog Id="ErrorDlg" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes" ErrorDialog="yes">
+        <Control Id="ErrorText" Type="Text" X="15" Y="40" Width="340" Height="120" TabSkip="no" NoPrefix="yes"
+                 Text="[ErrorText]" />
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="LibreSpatial Setup needs your attention" />
+        <Control Id="O" Type="PushButton" X="210" Y="200" Width="46" Height="17" Text="OK" Default="yes">
+          <Publish Event="EndDialog" Value="ErrorOk" />
+        </Control>
+        <Control Id="C" Type="PushButton" X="60" Y="200" Width="46" Height="17" Text="Cancel">
+          <Publish Event="EndDialog" Value="ErrorCancel" />
+        </Control>
+        <Control Id="A" Type="PushButton" X="10" Y="200" Width="46" Height="17" Text="Abort">
+          <Publish Event="EndDialog" Value="ErrorAbort" />
+        </Control>
+        <Control Id="R" Type="PushButton" X="260" Y="200" Width="46" Height="17" Text="Retry">
+          <Publish Event="EndDialog" Value="ErrorRetry" />
+        </Control>
+        <Control Id="I" Type="PushButton" X="110" Y="200" Width="46" Height="17" Text="Ignore">
+          <Publish Event="EndDialog" Value="ErrorIgnore" />
+        </Control>
+        <Control Id="Y" Type="PushButton" X="310" Y="200" Width="46" Height="17" Text="Yes">
+          <Publish Event="EndDialog" Value="ErrorYes" />
+        </Control>
+        <Control Id="N" Type="PushButton" X="160" Y="200" Width="46" Height="17" Text="No">
+          <Publish Event="EndDialog" Value="ErrorNo" />
+        </Control>
+      </Dialog>
+
+      <!-- Required by ICE20 and kept so the package never has to fall back on a missing dialog.
+           The package should not reach it: the effect DLL carries the version in its file name
+           and Restart Manager is disabled, so no file in use is replaced in place. -->
+      <Dialog Id="FilesInUse" Width="370" Height="270" Title="LibreSpatial Setup" NoMinimize="yes" ErrorDialog="yes">
+        <Control Id="Title" Type="Text" X="15" Y="12" Width="340" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="Files in use" />
+        <Control Id="Body" Type="Text" X="15" Y="40" Width="340" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="These programs are using files that Setup needs. Close them, then choose Retry." />
+        <Control Id="ProcessList" Type="ListBox" X="15" Y="100" Width="340" Height="100" Property="FileInUseProcess" Sunken="yes" />
+        <Control Id="RetryBtn" Type="PushButton" X="160" Y="243" Width="56" Height="17" Text="Retry" Default="yes">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="ExitBtn" Type="PushButton" X="222" Y="243" Width="56" Height="17" Text="Exit">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="IgnoreBtn" Type="PushButton" X="284" Y="243" Width="56" Height="17" Text="Ignore">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+      </Dialog>
+
+    </UI>
+  </Fragment>
+</Wix>

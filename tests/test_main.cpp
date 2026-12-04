@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 the LibreSpatial contributors
+// Unit checks for the M0 DSP core. No test framework: one binary, printed measurements,
+// non-zero exit on any failure. Every numeric reference here is computed with code that is
+// independent of the implementation under test (naive DFT / direct time-domain convolution).
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "os/biquad.h"
+#include "os/convolution.h"
+#include "os/fft.h"
+#include "os/layout.h"
+#include "os/oshr.h"
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void check(bool ok, const char* name, double measured, double limit, const char* unit) {
+    ++g_checks;
+    if (!ok) ++g_failures;
+    std::printf("%-4s %-46s measured %12.6f %-7s limit %10.6f\n", ok ? "PASS" : "FAIL", name,
+                measured, unit, limit);
+    std::fflush(stdout);
+}
+
+void check_true(bool ok, const char* name, const char* detail) {
+    ++g_checks;
+    if (!ok) ++g_failures;
+    std::printf("%-4s %-46s %s\n", ok ? "PASS" : "FAIL", name, detail);
+    std::fflush(stdout);
+}
+
+double dtft_abs_db(const std::vector<float>& h, double sample_rate, double freq) {
+    const double w = 2.0 * 3.14159265358979323846 * freq / sample_rate;
+    std::complex<double> acc(0.0, 0.0);
+    for (size_t n = 0; n < h.size(); ++n) acc += double(h[n]) * std::polar(1.0, -w * double(n));
+    return 20.0 * std::log10(std::max(std::abs(acc), 1e-30));
+}
+
+void test_layout() {
+    check_true(os::layout_from_channels(8) == os::Layout::SevenOne, "layout: 8ch -> 7.1", "");
+    check_true(os::layout_from_channels(3) == os::Layout::Unknown, "layout: 3ch -> unknown", "");
+    check_true(os::is_renderable(os::Layout::FiveOne), "layout: 5.1 renderable", "");
+    check_true(!os::is_renderable(os::Layout::Unknown), "layout: unknown not renderable", "");
+}
+
+void test_fft() {
+    constexpr size_t n = 256;
+    os::Fft fft(n);
+    std::vector<std::complex<float>> data(n);
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (auto& v : data) v = {dist(rng), dist(rng)};
+    const auto original = data;
+    fft.forward(data.data());
+    fft.inverse(data.data());
+    double worst = 0.0;
+    for (size_t i = 0; i < n; ++i) worst = std::max(worst, double(std::abs(data[i] - original[i])));
+    check(worst <= 1e-6, "fft: round-trip error", worst, 1e-6, "abs");
+
+    // a single complex exponential must land in exactly one bin
+    std::vector<std::complex<float>> tone(n, {0.0f, 0.0f});
+    for (size_t i = 0; i < n; ++i) tone[i] = std::polar(1.0f, float(2.0 * 3.14159265358979323846 * 5.0 * double(i) / double(n)));
+    fft.forward(tone.data());
+    double peak_bin = 0.0, other = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (i == 5) peak_bin = std::abs(tone[i]);
+        else other = std::max(other, double(std::abs(tone[i])));
+    }
+    check(peak_bin / std::max(other, 1e-12) >= 1e5, "fft: tone isolation", peak_bin / std::max(other, 1e-12), 1e5, "ratio");
+}
+
+void test_biquad() {
+    constexpr double fs = 48000.0;
+    const double f0 = 1000.0, gain_db = 6.0, q = 1.0;
+    const auto c = os::peaking(fs, f0, gain_db, q);
+
+    // (a) time-domain filtering vs the design target |H(f0)| = 10^(G/20) = A^2
+    std::vector<float> impulse(4096, 0.0f);
+    impulse[0] = 1.0f;
+    os::BiquadState st;
+    std::vector<float> ir(impulse.size());
+    for (size_t i = 0; i < impulse.size(); ++i) ir[i] = os::biquad_step(c, st, impulse[i]);
+    const double measured_gain = dtft_abs_db(ir, fs, f0);
+    check(std::fabs(measured_gain - gain_db) <= 0.05, "biquad: peaking gain at f0", std::fabs(measured_gain - gain_db), 0.05, "dB");
+    const double dc = dtft_abs_db(ir, fs, 1.0);
+    check(std::fabs(dc) <= 0.05, "biquad: peaking unity at DC", std::fabs(dc), 0.05, "dB");
+    const double nyq = dtft_abs_db(ir, fs, fs / 2.0 - 1.0);
+    check(std::fabs(nyq) <= 0.10, "biquad: peaking unity at Nyquist", std::fabs(nyq), 0.10, "dB");
+
+    // (b) magnitude_db() agrees with the time-domain path at 24 probe frequencies
+    double worst = 0.0;
+    for (int i = 1; i < 24; ++i) {
+        const double f = fs * 0.5 * double(i) / 24.0;
+        worst = std::max(worst, std::fabs(dtft_abs_db(ir, fs, f) - os::magnitude_db(c, fs, f)));
+    }
+    check(worst <= 0.01, "biquad: analyser vs impulse response", worst, 0.01, "dB");
+
+    // (c) a 0 dB cascade must be transparent
+    os::BiquadCascade cascade;
+    cascade.set_coeffs({os::peaking(fs, 250.0, 0.0, 0.7), os::high_shelf(fs, 6000.0, 0.0)});
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> a(512), b(512);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = b[i] = dist(rng);
+    float* chans[2] = {a.data(), b.data()};
+    cascade.process(chans, 2, a.size());
+    double err = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) err = std::max(err, double(std::fabs(a[i] - b[i])));
+    check(err <= 1e-9, "biquad: 0 dB cascade is transparent", err, 1e-9, "abs");
+}
+
+std::vector<float> naive_convolve(const std::vector<float>& x, const std::vector<float>& h) {
+    std::vector<float> y(x.size(), 0.0f);
+    for (size_t n = 0; n < x.size(); ++n) {
+        double acc = 0.0;
+        for (size_t t = 0; t < h.size() && t <= n; ++t) acc += double(h[t]) * double(x[n - t]);
+        y[n] = static_cast<float>(acc);
+    }
+    return y;
+}
+
+void test_convolution() {
+    constexpr size_t kBlock = 128;
+    constexpr size_t kTaps = 300;
+    constexpr size_t kIn = 2, kOut = 2;
+    constexpr size_t kFrames = 2048;
+
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+
+    std::vector<float> ir(kOut * kIn * kTaps);
+    for (auto& v : ir) v = dist(rng);
+
+    std::vector<float> x(kIn * kFrames);
+    for (auto& v : x) v = dist(rng);
+
+    os::ConvolverMatrix conv;
+    const bool prepared = conv.prepare(kIn, kOut, kTaps, ir.data(), kBlock);
+    check_true(prepared, "convolver: prepare", prepared ? "ok" : "failed");
+    if (!prepared) return;
+    check_true(conv.partitions() == 3, "convolver: 300 taps / 128 -> 3 partitions",
+               std::to_string(conv.partitions()).c_str());
+
+    std::vector<float> out(kOut * kFrames, 0.0f);
+    std::vector<float> in_block(kIn * kBlock), out_block(kOut * kBlock);
+    std::vector<const float*> in_ptrs(kIn);
+    std::vector<float*> out_ptrs(kOut);
+    for (size_t c = 0; c < kIn; ++c) in_ptrs[c] = in_block.data() + c * kBlock;
+    for (size_t c = 0; c < kOut; ++c) out_ptrs[c] = out_block.data() + c * kBlock;
+
+    for (size_t base = 0; base < kFrames; base += kBlock) {
+        for (size_t c = 0; c < kIn; ++c)
+            for (size_t n = 0; n < kBlock; ++n) in_block[c * kBlock + n] = x[c * kFrames + base + n];
+        conv.process(in_ptrs.data(), out_ptrs.data());
+        for (size_t c = 0; c < kOut; ++c)
+            for (size_t n = 0; n < kBlock; ++n) out[c * kFrames + base + n] = out_block[c * kBlock + n];
+    }
+
+    double worst = 0.0;
+    for (size_t o = 0; o < kOut; ++o) {
+        for (size_t i = 0; i < kIn; ++i) {
+            std::vector<float> xs(x.begin() + i * kFrames, x.begin() + (i + 1) * kFrames);
+            std::vector<float> hs(ir.begin() + (o * kIn + i) * kTaps, ir.begin() + (o * kIn + i + 1) * kTaps);
+            const auto ref = naive_convolve(xs, hs);
+            for (size_t n = 0; n < kFrames; ++n) worst = std::max(worst, double(std::fabs(ref[n])));
+            for (size_t n = 0; n < kFrames; ++n)
+                worst = std::max(worst, double(std::fabs(out[o * kFrames + n] - 0.0)));
+        }
+    }
+    // compare per output channel: out[o] is the sum over inputs of the naive results
+    double err = 0.0, scale = 0.0;
+    for (size_t o = 0; o < kOut; ++o) {
+        std::vector<double> acc(kFrames, 0.0);
+        for (size_t i = 0; i < kIn; ++i) {
+            std::vector<float> xs(x.begin() + i * kFrames, x.begin() + (i + 1) * kFrames);
+            std::vector<float> hs(ir.begin() + (o * kIn + i) * kTaps, ir.begin() + (o * kIn + i + 1) * kTaps);
+            const auto ref = naive_convolve(xs, hs);
+            for (size_t n = 0; n < kFrames; ++n) acc[n] += double(ref[n]);
+        }
+        for (size_t n = 0; n < kFrames; ++n) {
+            err = std::max(err, std::fabs(acc[n] - double(out[o * kFrames + n])));
+            scale = std::max(scale, std::fabs(acc[n]));
+        }
+    }
+    const double rel_db = 20.0 * std::log10(std::max(err / std::max(scale, 1e-12), 1e-12));
+    check(rel_db <= -100.0, "convolver: vs naive direct convolution", rel_db, -100.0, "dBFS rel");
+    (void)worst;
+}
+
+void test_convolution_latency() {
+    constexpr size_t kBlock = 128;
+    constexpr size_t kFrames = 1024;
+    const float ir[4] = {1.0f, 0.0f, 0.0f, 1.0f};  // identity matrix, 1 tap
+    os::ConvolverMatrix conv;
+    if (!conv.prepare(2, 2, 1, ir, kBlock)) {
+        check_true(false, "convolver: delta prepare", "failed");
+        return;
+    }
+    std::vector<float> in(2 * kFrames, 0.0f), out(2 * kFrames, 0.0f);
+    in[0] = 1.0f;
+    in[kFrames + 5] = 0.5f;
+    std::vector<float> ib(2 * kBlock), ob(2 * kBlock);
+    const float* ip[2] = {ib.data(), ib.data() + kBlock};
+    float* op[2] = {ob.data(), ob.data() + kBlock};
+    for (size_t base = 0; base < kFrames; base += kBlock) {
+        for (size_t c = 0; c < 2; ++c)
+            for (size_t n = 0; n < kBlock; ++n) ib[c * kBlock + n] = in[c * kFrames + base + n];
+        conv.process(ip, op);
+        for (size_t c = 0; c < 2; ++c)
+            for (size_t n = 0; n < kBlock; ++n) out[c * kFrames + base + n] = ob[c * kBlock + n];
+    }
+    double err = 0.0;
+    for (size_t i = 0; i < in.size(); ++i) err = std::max(err, double(std::fabs(in[i] - out[i])));
+    check(err <= 1e-6, "convolver: identity IR adds no latency/shift", err, 1e-6, "abs");
+}
+
+void test_oshr() {
+    os::OshrSet set;
+    set.sample_rate = 48000;
+    set.ir_len = 64;
+    set.metadata_json = R"({"name":"synthetic","licence":"Apache-2.0","author":"test"})";
+    for (int p = 0; p < 3; ++p) {
+        os::OshrPosition pos;
+        pos.azimuth_deg = float(p * 30 - 30);
+        pos.elevation_deg = 0.0f;
+        pos.hrirs.resize(2 * 64);
+        for (size_t i = 0; i < pos.hrirs.size(); ++i) pos.hrirs[i] = float(std::sin(0.1 * double(i + p)));
+        set.positions.push_back(std::move(pos));
+    }
+    const std::string path = "oshr_roundtrip_test.oshr";
+    std::string err;
+    const bool wrote = os::write_oshr(path, set, &err);
+    check_true(wrote, "oshr: write", wrote ? "ok" : err.c_str());
+    if (!wrote) return;
+
+    os::OshrSet read_back;
+    const bool read = os::read_oshr(path, &read_back, &err);
+    check_true(read, "oshr: read", read ? "ok" : err.c_str());
+    if (!read) return;
+
+    check_true(read_back.sample_rate == 48000 && read_back.ir_len == 64 && read_back.positions.size() == 3,
+               "oshr: header fields restored", "");
+    check_true(read_back.metadata_json == set.metadata_json, "oshr: metadata restored", "");
+
+    double worst = 0.0;
+    for (size_t p = 0; p < set.positions.size(); ++p)
+        for (size_t i = 0; i < set.positions[p].hrirs.size(); ++i)
+            worst = std::max(worst, double(std::fabs(set.positions[p].hrirs[i] - read_back.positions[p].hrirs[i])));
+    check(worst == 0.0, "oshr: payload is bit-exact", worst, 0.0, "abs");
+
+    // corrupt one payload byte -> checksum must reject it
+    std::FILE* f = std::fopen(path.c_str(), "r+b");
+    if (f != nullptr) {
+        std::fseek(f, 200, SEEK_SET);
+        const int byte = 0x7f;
+        std::fwrite(&byte, 1, 1, f);
+        std::fclose(f);
+    }
+    os::OshrSet corrupt;
+    const bool rejected = !os::read_oshr(path, &corrupt, &err);
+    check_true(rejected, "oshr: corrupted payload rejected", rejected ? err.c_str() : "ACCEPTED (bug)");
+    std::remove(path.c_str());
+}
+
+void test_onset() {
+    constexpr size_t kCh = 2, kLen = 128;
+    std::vector<float> ir(kCh * kLen, 0.0f);
+    // main arrival at lag 30, a pre-echo-free tail
+    for (size_t n = 0; n < 40; ++n) {
+        const float v = float(std::exp(-0.08 * double(n)) * std::cos(0.4 * double(n)));
+        ir[30 + n] += v;
+        ir[kLen + 30 + n] += 0.8f * v;
+    }
+    const size_t onset = os::find_onset(ir.data(), kCh, kLen);
+    check(onset == 30, "oshr: onset of delayed IR", double(onset), 30.0, "samples");
+
+    const bool aligned = os::align_onset(&ir, kCh, kLen, onset);
+    check_true(aligned, "oshr: align_onset", aligned ? "ok" : "failed");
+    check(os::find_onset(ir.data(), kCh, kLen) == 0, "oshr: onset zero after alignment",
+          double(os::find_onset(ir.data(), kCh, kLen)), 0.0, "samples");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("== LibreSpatial core unit checks ==\n");
+    if (argc > 1) {
+        // Interop check: read a container produced by tools/hrtf-convert.py, proving the
+        // two independent implementations of the format agree.
+        os::OshrSet set;
+        std::string err;
+        const bool ok = os::read_oshr(argv[1], &set, &err);
+        check_true(ok, "interop: python-written .oshr readable by C++", ok ? err.c_str() : err.c_str());
+        if (ok) {
+            std::printf("       rate=%u ir_len=%u positions=%zu metadata=%s\n", set.sample_rate,
+                        set.ir_len, set.positions.size(), set.metadata_json.c_str());
+        }
+        std::printf("== %d checks, %d failed ==\n", g_checks, g_failures);
+        return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    test_layout();
+    test_fft();
+    test_biquad();
+    test_convolution();
+    test_convolution_latency();
+    test_oshr();
+    test_onset();
+    std::printf("== %d checks, %d failed ==\n", g_checks, g_failures);
+    return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

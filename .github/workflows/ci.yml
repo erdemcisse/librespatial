@@ -1,0 +1,72 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (2026-07-16)
+
+      - name: Licence and provenance gate
+        run: python tools/licence_gate.py .
+
+      - name: No third-party product names
+        run: python tools/forbidden_terms.py .
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Unit checks
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  updater:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (2026-07-16)
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build the updater library, the CLI and the tray
+        run: |
+          dotnet build app/LibreSpatial.Updater/LibreSpatial.Updater.csproj -c Release
+          dotnet build app/LibreSpatial.Updater.Cli/LibreSpatial.Updater.Cli.csproj -c Release
+          dotnet build app/LibreSpatial.Tray/LibreSpatial.Tray.csproj -c Release
+
+      - name: Updater self-test (no network, no NuGet)
+        run: dotnet run --project app/LibreSpatial.Updater.Tests -c Release -- --selftest
+
+      - name: Tray self-test (no desktop, no registry write)
+        run: dotnet run --project app/LibreSpatial.Tray -c Release -- --selftest
+
+      - name: Installer check (offline, synthetic registry export)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/installer_check.ps1
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (2026-07-16)
+      - name: No evidence, no binaries, no vendor blobs
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Ei '^(research|bin|data)/|\.(dll|exe|db|winmd|bin)$'; then
+            echo "forbidden artefact tracked"; exit 1
+          fi
+          echo "tree is clean of evidence artefacts"
+      - name: SPDX headers present
+        run: python tools/licence_gate.py .
+      - name: No third-party product names
+        run: python tools/forbidden_terms.py .

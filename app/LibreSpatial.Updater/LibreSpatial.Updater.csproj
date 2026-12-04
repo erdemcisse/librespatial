@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>LibreSpatial.Updater</AssemblyName>
+    <RootNamespace>LibreSpatial.Updater</RootNamespace>
+    <Version>0.1.0</Version>
+    <Description>GitHub release feed, verification and install for LibreSpatial.</Description>
+    <Authors>the LibreSpatial contributors</Authors>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+
+    <!-- The feed repository is a build-time value (D4): the release job passes
+         -p:UpdateRepository=OWNER/REPO and it lands in assembly metadata. A build
+         without it carries no repository, and the updater says so instead of
+         guessing. Nothing writes it to settings.json. -->
+    <UpdateRepository Condition="'$(UpdateRepository)' == ''"></UpdateRepository>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(UpdateRepository)' != ''">
+    <AssemblyMetadata Include="UpdateRepository" Value="$(UpdateRepository)" />
+  </ItemGroup>
+
+</Project>

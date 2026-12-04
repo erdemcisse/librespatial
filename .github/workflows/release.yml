@@ -1,0 +1,188 @@
+name: release
+
+# Contract: docs/DISTRIBUTION.md section 6. The tag is the only version source; every
+# asset named there is built here, and a missing asset fails the job instead of shipping
+# an incomplete release.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (2026-07-16)
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Derive the versions from the tag
+        id: ver
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG
+          if ($tag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "tag '$tag' is not vMAJOR.MINOR.PATCH" }
+          $major = [int]$Matches[1]; $minor = [int]$Matches[2]; $patch = [int]$Matches[3]
+          if ($major -gt 255 -or $minor -gt 255) { throw 'MAJOR and MINOR must be <= 255 for the MSI ProductVersion' }
+          if ($patch -gt 654) { throw 'PATCH must be <= 654 for the MSI ProductVersion' }
+          $product = "$major.$minor.$patch"
+          $msiVersion = "$major.$minor." + ($patch * 100 + 99)
+          "product=$product" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "msi=$msiVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Gates before anything is built
+        run: |
+          python tools/licence_gate.py .
+          python tools/forbidden_terms.py .
+          python tests/release_check.py
+
+      - name: Configure and build the effect and its tests
+        run: |
+          cmake -S . -B build-apo -DCMAKE_BUILD_TYPE=Release -DBUILD_APO=ON
+          cmake --build build-apo --config Release
+
+      - name: Unit checks
+        run: ctest --test-dir build-apo -C Release --output-on-failure
+
+      - name: Build the updater, the command line and the tray
+        shell: powershell
+        env:
+          PRODUCT_VERSION: ${{ steps.ver.outputs.product }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          $version = $env:PRODUCT_VERSION
+          $repository = $env:REPOSITORY
+          dotnet build app/LibreSpatial.Updater/LibreSpatial.Updater.csproj -c Release -p:Version=$version -p:UpdateRepository=$repository
+          dotnet build app/LibreSpatial.Updater.Cli/LibreSpatial.Updater.Cli.csproj -c Release -p:Version=$version -p:UpdateRepository=$repository
+          dotnet build app/LibreSpatial.Tray/LibreSpatial.Tray.csproj -c Release -p:Version=$version -p:UpdateRepository=$repository
+          dotnet build app/LibreSpatial.Updater.Tests/LibreSpatial.Updater.Tests.csproj -c Release -p:Version=$version -p:UpdateRepository=$repository
+
+      - name: Self-tests
+        shell: powershell
+        run: |
+          dotnet run --project app/LibreSpatial.Updater.Tests -c Release --no-build -- --selftest
+          dotnet run --project app/LibreSpatial.Tray -c Release --no-build -- --selftest
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests/installer_check.ps1
+
+      - name: Restore the pinned packaging tool and build the MSI
+        shell: powershell
+        env:
+          MSI_VERSION: ${{ steps.ver.outputs.msi }}
+        run: |
+          dotnet tool restore
+          powershell -NoProfile -ExecutionPolicy Bypass -File installer/wix/build.ps1 -Version $env:MSI_VERSION -AcceptEula
+
+      - name: Stage the release assets and their checksums
+        shell: powershell
+        env:
+          PRODUCT_VERSION: ${{ steps.ver.outputs.product }}
+          MSI_VERSION: ${{ steps.ver.outputs.msi }}
+        run: |
+          $version = $env:PRODUCT_VERSION
+          # F-WP11-1: build.ps1 writes the encoded version (0.2.199 for tag 0.2.1), the
+          # published asset carries the tag version. Copy the file that was built.
+          $built = "LibreSpatial-$env:MSI_VERSION-x64.msi"
+          $msi = "LibreSpatial-$version-x64.msi"
+          if (-not (Test-Path -LiteralPath 'out')) { New-Item -ItemType Directory -Path out -Force | Out-Null }
+          Copy-Item -LiteralPath "build-msi\$built" -Destination "out\$msi" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "out\$msi").Hash.ToLowerInvariant()
+          "$hash  $msi" | Out-File -FilePath "out\$msi.sha256" -Encoding ascii
+          Copy-Item -LiteralPath build-apo/Release/LibreSpatialApo.dll -Destination out -Force
+          Copy-Item -LiteralPath app/LibreSpatial.Tray/bin/Release/net10.0-windows/LibreSpatialTray.exe -Destination out -Force
+          Copy-Item -LiteralPath app/LibreSpatial.Updater.Cli/bin/Release/net10.0/osupdate.exe -Destination out -Force
+          Copy-Item -LiteralPath app/LibreSpatial.Updater.Cli/bin/Release/net10.0/osupdate.dll -Destination out -Force
+          python tools/sbom.py --version $version --output out/sbom.spdx.json "out\$msi" out/LibreSpatialApo.dll out/LibreSpatialTray.exe out/osupdate.exe out/osupdate.dll
+
+      # U6: the tagged build must be the build that ships. `osupdate.exe stamp` prints
+      # the version= and repository= lines this binary carries; the file versions of
+      # the staged executables must start with the tag, and the staged updater DLL
+      # must hash the same as the one whose stamp was just read.
+      - name: Assert the packaged binaries carry the tag
+        shell: powershell
+        env:
+          PRODUCT_VERSION: ${{ steps.ver.outputs.product }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # The stamp command prints version= and repository= lines; both must match.
+          $expected = $env:PRODUCT_VERSION
+          $stamp = & 'app/LibreSpatial.Updater.Cli/bin/Release/net10.0/osupdate.exe' stamp
+          if ($LASTEXITCODE -ne 0) { throw "osupdate.exe stamp exited $LASTEXITCODE" }
+          $values = @{}
+          foreach ($line in $stamp) {
+            $pair = $line.Split('=', 2)
+            if ($pair.Count -eq 2) { $values[$pair[0]] = $pair[1] }
+          }
+          $version = [string]$values['version']
+          if ($version -ne $expected -and -not $version.StartsWith($expected + '.', [StringComparison]::Ordinal)) {
+            throw "the packaged updater reports version '$version', the tag is '$expected'"
+          }
+          if ([string]$values['repository'] -ne $env:REPOSITORY) {
+            throw "the packaged updater carries repository '$($values['repository'])', the release is '$env:REPOSITORY'"
+          }
+          foreach ($name in @('LibreSpatialTray.exe', 'osupdate.exe')) {
+            $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path (Join-Path 'out' $name)))
+            if (-not $info.FileVersion.StartsWith($expected, [StringComparison]::Ordinal)) {
+              throw "$name carries file version '$($info.FileVersion)', the tag is '$expected'"
+            }
+          }
+          $built = (Get-FileHash -Algorithm SHA256 -LiteralPath 'app/LibreSpatial.Updater.Cli/bin/Release/net10.0/osupdate.dll').Hash
+          $staged = (Get-FileHash -Algorithm SHA256 -LiteralPath 'out/osupdate.dll').Hash
+          if ($built -ne $staged) { throw 'the staged osupdate.dll is not the binary whose stamp was asserted' }
+
+      - name: Every asset must exist before the release is created
+        shell: powershell
+        env:
+          PRODUCT_VERSION: ${{ steps.ver.outputs.product }}
+        run: |
+          $version = $env:PRODUCT_VERSION
+          $required = @(
+            "out\LibreSpatial-$version-x64.msi",
+            "out\LibreSpatial-$version-x64.msi.sha256",
+            'out\sbom.spdx.json')
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_) })
+          if ($missing.Count -gt 0) { throw ('missing release asset(s): ' + ($missing -join ', ')) }
+
+      - name: Write SHA256SUMS.txt over the published assets
+        shell: powershell
+        env:
+          PRODUCT_VERSION: ${{ steps.ver.outputs.product }}
+        run: |
+          $version = $env:PRODUCT_VERSION
+          $names = @(
+            "LibreSpatial-$version-x64.msi",
+            "LibreSpatial-$version-x64.msi.sha256",
+            'sbom.spdx.json')
+          $lines = foreach ($name in $names) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path 'out' $name)).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Out-File -FilePath out/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish the release with the four contract assets
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          PRODUCT_VERSION: ${{ steps.ver.outputs.product }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $env:PRODUCT_VERSION
+          $assets = @(
+            "out\LibreSpatial-$version-x64.msi",
+            "out\LibreSpatial-$version-x64.msi.sha256",
+            'out\SHA256SUMS.txt',
+            'out\sbom.spdx.json')
+          gh release create $tag --title "LibreSpatial $version" --verify-tag --notes "LibreSpatial $version. Checksums: SHA256SUMS.txt; contents: sbom.spdx.json. See docs/DISTRIBUTION.md." @assets

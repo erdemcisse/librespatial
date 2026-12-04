@@ -1,0 +1,789 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 the LibreSpatial contributors
+
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Offline checks for installer/Install.ps1.
+
+.DESCRIPTION
+    Parses the installer, redefines its functions in this session and exercises
+    them against synthetic data. Registry writes go to throwaway HKCU keys that
+    are deleted again; nothing is written to HKLM, nothing is elevated and the
+    audio service is never restarted: the restart is mocked.
+#>
+[CmdletBinding()]
+param(
+    [string]$Script = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($Script)) {
+    $Script = Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath 'installer\Install.ps1'
+}
+
+$script:Checks = 0
+$script:Failures = 0
+
+function Expect {
+    param([string]$Name, $Actual, $Expected)
+    $script:Checks = $script:Checks + 1
+    if ("$Actual" -ceq "$Expected") { return }
+    $script:Failures = $script:Failures + 1
+    Write-Host ('FAIL ' + $Name)
+    Write-Host ('  actual  : ' + "$Actual")
+    Write-Host ('  expected: ' + "$Expected")
+}
+
+function Wrap-At {
+    param([string]$Text, [int]$Index)
+    if ($Text.Length -le ($Index + 2)) { return $Text }
+    $head = $Text.Substring(0, $Index)
+    $tail = $Text.Substring($Index)
+    $break = [string][char]13 + [string][char]10
+    if ($head.EndsWith(',')) { return ($head + '\' + $break + $tail) }
+    return ($head + ',\' + $break + $tail)
+}
+
+function New-Hex7Line {
+    param([string]$Name, [string[]]$Values)
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    foreach ($value in $Values) {
+        foreach ($item in [System.Text.Encoding]::Unicode.GetBytes($value)) { [void]$bytes.Add($item) }
+        [void]$bytes.Add(0)
+        [void]$bytes.Add(0)
+    }
+    [void]$bytes.Add(0)
+    [void]$bytes.Add(0)
+    $pairs = New-Object System.Collections.ArrayList
+    foreach ($item in $bytes.ToArray()) { [void]$pairs.Add(('{0:x2}' -f $item)) }
+    $line = '"' + $Name + '"=hex(7):' + ($pairs -join ',')
+    return (Wrap-At -Text $line -Index 59)
+}
+
+# constants the installer functions read from their scope
+$FxGuid = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}'
+$ModeGuid = '{d3993a3f-99c2-4402-b5ec-a92a0367664b}'
+$SlotIndex = @{ LFX = 1; GFX = 2; SFX = 5; MFX = 6; EFX = 7 }
+$SlotOrder = @('EFX', 'MFX', 'SFX', 'LFX')
+$ProductKeyName = 'HKLM\SOFTWARE\LibreSpatial'
+$ProductKey = 'HKLM:\SOFTWARE\LibreSpatial'
+$GuardKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
+$GuardValue = 'DisableProtectedAudioDG'
+$GuardAbsent = '<absent>'
+$ConsentValue = 'ConsentUnsigned'
+$RecordPrefix = 'OriginalAPO'
+$DllNameValue = 'ApoDllName'
+$DllPathValue = 'ApoDllPath'
+$DllBaseName = 'LibreSpatialApo'
+$RenderRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+$ExitFailure = 1
+$ExitDeclined = 1602
+$ExitElevationRefused = 1223
+$ModeSetValue = '{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'
+$UsersSid = 'S-1-5-32-545'
+$LocalServiceSid = 'S-1-5-19'
+$AdminsSid = 'S-1-5-32-544'
+$SystemSid = 'S-1-5-18'
+
+$sandboxRoot = Join-Path -Path $env:TEMP -ChildPath ('LibreSpatialTest-' + [guid]::NewGuid().ToString('N'))
+$ProgramDataRoot = $sandboxRoot
+$BackupRootDefault = Join-Path -Path $sandboxRoot -ChildPath 'backup'
+$ConfigDir = Join-Path -Path $sandboxRoot -ChildPath 'config'
+$ConfigPath = Join-Path -Path $ConfigDir -ChildPath 'config.json'
+$LogDir = Join-Path -Path $sandboxRoot -ChildPath 'logs'
+$ApoDir = Join-Path -Path $sandboxRoot -ChildPath 'apo'
+$ConfigText = '{"schemaVersion":1,"bypass":false}'
+[void][System.IO.Directory]::CreateDirectory($sandboxRoot)
+
+# parse the installer and redefine every function in this session
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$parseErrors)
+Expect 'installer parses without syntax errors' (@($parseErrors).Count) 0
+if (@($parseErrors).Count -gt 0) {
+    foreach ($errorItem in $parseErrors) { Write-Host ('  parse: ' + $errorItem.Message) }
+    Write-Host ('installer check: ' + $script:Failures + ' failure(s)')
+    exit 1
+}
+
+$installerText = [System.IO.File]::ReadAllText($Script)
+$functionNodes = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+foreach ($node in $functionNodes) { Invoke-Expression $node.Extent.Text }
+
+Expect 'installer defines the target ladder' ([bool](Get-Command -Name Get-LadderSlot -ErrorAction SilentlyContinue)) 'True'
+Expect 'installer defines the apply gate' ([bool](Get-Command -Name Get-ApplyGate -ErrorAction SilentlyContinue)) 'True'
+Expect 'installer defines the restore step' ([bool](Get-Command -Name Invoke-RestoreOne -ErrorAction SilentlyContinue)) 'True'
+Expect 'Open-WriteKey opens the key for writing' (((Get-Command Open-WriteKey).Definition) -match 'OpenSubKey\(\s*\$sub') 'True'
+
+# 1 backup folder shape, never overwritten, administrators and system only
+$backupDeviceKey = '679a2456ae354bcaa6bc72dd2e6a9818'
+$fixedTime = [datetime]::SpecifyKind([datetime]'2024-01-02T03:04:05', [System.DateTimeKind]::Utc)
+$backupPath = New-BackupPath -Root $BackupRootDefault -DeviceKey $backupDeviceKey -When $fixedTime
+Expect 'backup path is device key plus utc timestamp' $backupPath (Join-Path (Join-Path $BackupRootDefault $backupDeviceKey) '20240102T030405Z')
+[void][System.IO.Directory]::CreateDirectory($backupPath)
+$secondPath = New-BackupPath -Root $BackupRootDefault -DeviceKey $backupDeviceKey -When $fixedTime
+Expect 'backup path is never reused' $secondPath ($backupPath + '-1')
+Expect 'backup folder is administrators and system only' (Get-BackupAclSpec) 'S-1-5-32-544:FullControl;S-1-5-18:FullControl;inheritance:protected'
+Expect 'backup folder drops inherited entries' (((Get-Command Set-FolderAcl).Definition) -match 'SetAccessRuleProtection\(\$true,\s*\$false\)') 'True'
+Expect 'backup acl delegates to the folder setter' (((Get-Command Set-PrivateFolderAcl).Definition) -match 'Set-FolderAcl') 'True'
+Expect 'backup acl passes the backup spec' (((Get-Command Set-PrivateFolderAcl).Definition).Contains('Get-BackupAclSpec')) 'True'
+Expect 'config folder is user writable and service readable' (Get-ConfigAclSpec) 'S-1-5-32-545:Modify;S-1-5-19:ReadAndExecute;S-1-5-32-544:FullControl;S-1-5-18:FullControl;inheritance:protected'
+Expect 'logs folder is service writable' (Get-LogsAclSpec) 'S-1-5-19:Modify;S-1-5-32-544:FullControl;S-1-5-18:FullControl;inheritance:protected'
+Expect 'acl specs come from the well known sids' (($UsersSid + ',' + $LocalServiceSid + ',' + $AdminsSid + ',' + $SystemSid)) 'S-1-5-32-545,S-1-5-19,S-1-5-32-544,S-1-5-18'
+$aclDir = Join-Path $sandboxRoot 'acl-probe'
+$mySid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+$aclError = ''
+try { Set-FolderAcl -Path $aclDir -Spec ((Get-LogsAclSpec) + ';' + $mySid + ':FullControl') } catch { $aclError = $_.Exception.InnerException.Message }
+Expect 'folder acl applies a sid spec to a real folder' $aclError ''
+if ($aclError -eq '') {
+$aclInfo = Get-Acl -LiteralPath $aclDir
+Expect 'folder acl protects the folder from inheritance' $aclInfo.AreAccessRulesProtected 'True'
+Expect 'folder acl applies one rule per spec entry' (@($aclInfo.Access).Count) 4
+Expect 'folder acl grants the local service modify' (@($aclInfo.Access | Where-Object { ($_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $LocalServiceSid) -and ($_.AccessControlType -eq 'Allow') }).Count) 1
+}
+
+# 2 config created only when absent, never rewritten
+Expect 'config is created when absent' (Write-ConfigFile -Path $ConfigPath) 'created'
+Expect 'config holds schemaVersion 1 and bypass false' (([System.IO.File]::ReadAllText($ConfigPath)).Trim()) '{"schemaVersion":1,"bypass":false}'
+$configBytes = [System.IO.File]::ReadAllBytes($ConfigPath)
+Expect 'config is utf8 without a byte order mark' ($configBytes[0]) 123
+Expect 'config bytes are the exact contract text' ([System.Text.Encoding]::UTF8.GetString($configBytes)) '{"schemaVersion":1,"bypass":false}'
+Expect 'config has no trailing newline' ((($configBytes[$configBytes.Length - 1] -eq 10) -or ($configBytes[$configBytes.Length - 1] -eq 13))) 'False'
+Expect 'config write leaves no temporary file' (@(Get-ChildItem -LiteralPath $ConfigDir -Filter '*.tmp-*' -Force -ErrorAction SilentlyContinue).Count) 0
+Expect 'config write refuses a reparse point' (((Get-Command Write-ConfigFile).Definition).Contains('Assert-NoReparsePoint')) 'True'
+[System.IO.File]::WriteAllText($ConfigPath, '{"schemaVersion":9,"user":"kept"}', (New-Object System.Text.UTF8Encoding($false)))
+Expect 'config is kept when present' (Write-ConfigFile -Path $ConfigPath) 'kept'
+Expect 'config keeps the user content' ([System.IO.File]::ReadAllText($ConfigPath)) '{"schemaVersion":9,"user":"kept"}'
+Expect 'installer carries the exact default config text' ($installerText.Contains('{"schemaVersion":1,"bypass":false}')) 'True'
+
+# 3 slot ladder EFX, MFX, SFX, LFX
+$clsid = '{7F3C1A52-9B21-4A11-8E5E-2C44911D6AE0}'
+Expect 'ladder prefers EFX when it holds an effect' (Get-LadderSlot -SlotValues @{ EFX = @('{aaaa}'); MFX = @('{1111}'); SFX = @(); LFX = @() }) 'EFX'
+Expect 'ladder skips an empty EFX' (Get-LadderSlot -SlotValues @{ EFX = @(); MFX = @('{1111}'); SFX = @('{2222}'); LFX = @() }) 'MFX'
+Expect 'ladder falls back to SFX' (Get-LadderSlot -SlotValues @{ EFX = $null; MFX = @(); SFX = @('{2222}'); LFX = @('{3333}') }) 'SFX'
+Expect 'ladder falls back to LFX' (Get-LadderSlot -SlotValues @{ EFX = $null; MFX = $null; SFX = @(); LFX = @('{3333}') }) 'LFX'
+Expect 'ladder reports no slot when every slot is empty' (Get-LadderSlot -SlotValues @{ EFX = @(); MFX = $null; SFX = @(''); LFX = @() }) ''
+
+# 4 refuse before writing anything
+$occupied = @{ EFX = @(); MFX = @($clsid); SFX = @('{2222}'); LFX = @() }
+$pre = Test-InstallPrecondition -SlotValues $occupied -ClsidArg $clsid -LadderSlot 'MFX'
+Expect 'refuse when any slot already holds our clsid' $pre.Ok 'False'
+Expect 'refusal names the slot holding our clsid' ($pre.Reason -like '*MFX*') 'True'
+$emptySlots = @{ EFX = $null; MFX = $null; SFX = $null; LFX = $null }
+$pre = Test-InstallPrecondition -SlotValues $emptySlots -ClsidArg $clsid -LadderSlot ''
+Expect 'refuse when no slot holds any effect' $pre.Ok 'False'
+$freeSlots = @{ EFX = @(); MFX = @('{2222}'); SFX = @(); LFX = @() }
+$pre = Test-InstallPrecondition -SlotValues $freeSlots -ClsidArg $clsid -LadderSlot 'MFX'
+Expect 'accept a free target slot' $pre.Ok 'True'
+$applyBody = (Get-Command Invoke-Apply).Definition
+$preIndex = $applyBody.IndexOf('Test-InstallPrecondition')
+$writeIndex = $applyBody.IndexOf('Set-MultiString')
+Expect 'apply checks preconditions before writing' (($preIndex -ge 0) -and ($writeIndex -gt $preIndex)) 'True'
+
+# 5 versioned dll name and attribution
+Expect 'dll is registered under a versioned name' (Get-VersionedDllName -FileName 'LibreSpatialApo.dll' -Version '1.2.3.4') 'LibreSpatialApo-1.2.3.4.dll'
+Expect 'versioned name is not the fixed name' ((Get-VersionedDllName -FileName 'LibreSpatialApo.dll' -Version '1.2.3.4') -cne 'LibreSpatialApo.dll') 'True'
+Expect 'versioned name survives a padded version' (Get-VersionedDllName -FileName 'LibreSpatialApo.dll' -Version '1.2.3.4 (build 7)') 'LibreSpatialApo-1.2.3.47.dll'
+Expect 'attribution accepts our dll' (Test-AttributedDll -Path 'C:\ProgramData\LibreSpatial\apo\LibreSpatialApo-1.2.3.4.dll') 'True'
+Expect 'attribution rejects a foreign dll' (Test-AttributedDll -Path 'C:\Windows\System32\vinyl.dll') 'False'
+
+# 6 unregister keeps what it cannot attribute, verify throws, restart in finally
+Expect 'clsid attribution keeps a foreign server' (Get-ClsidAttribution -ServerPath 'C:\Windows\System32\vinyl.dll') 'foreign'
+Expect 'clsid attribution owns our server' (Get-ClsidAttribution -ServerPath 'C:\ProgramData\LibreSpatial\apo\LibreSpatialApo-1.0.0.0.dll') 'ours'
+Expect 'unregister removes only attributed entries' (((Get-Command Remove-AttributedClsid).Definition).Contains('-ne ''ours''')) 'True'
+Expect 'verify throws on failure' (((Get-Command Invoke-Verify).Definition).Contains('throw (''verify failed')) 'True'
+Expect 'unregister runs the restart helper' (((Get-Command Invoke-Unregister).Definition).Contains('Invoke-WithRestart')) 'True'
+Expect 'restart sits in a finally block' (((Get-Command Invoke-WithRestart).Definition) -match 'finally\s*\{\s*Restart-AudioService') 'True'
+$script:restartCalls = 0
+function Restart-AudioService { param([switch]$NoRestart) $script:restartCalls = $script:restartCalls + 1 }
+$rethrown = $false
+try { Invoke-WithRestart -Body { throw 'forced failure' } } catch { $rethrown = $true }
+Expect 'restart runs while the body throws' $script:restartCalls 1
+Expect 'the failure is raised after the restart' $rethrown 'True'
+
+# 7 restore uses the recorded path, never a fixed folder
+$restoreError = ''
+try { Invoke-RestoreOne -DeviceKey 'abc' -Record 'SFX||C:\nope\backup-xyz|LibreSpatialApo-1.0.0.0.dll|HKLM:\X' } catch { $restoreError = $_.Exception.Message }
+Expect 'restore uses the recorded backup path' ($restoreError -like '*C:\nope\backup-xyz*') 'True'
+Expect 'restore has no fixed backup folder' ($installerText.Contains('apo-backup')) 'False'
+$record = Format-OriginalRecord -SlotName 'MFX' -Displaced '{2222}' -BackupPath 'C:\ProgramData\LibreSpatial\backup\abc\20240102T030405Z' -DllName 'LibreSpatialApo-1.0.0.0.dll' -FxKey 'HKLM:\X'
+$parsedRecord = Read-OriginalRecord -Text $record
+Expect 'install record keeps the backup path' $parsedRecord.backup 'C:\ProgramData\LibreSpatial\backup\abc\20240102T030405Z'
+Expect 'install record keeps the slot' $parsedRecord.slot 'MFX'
+
+# 9b the guard record restores a DWORD and deletes an absent value (review I4/I8)
+$guardSandbox = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+New-Item -Path $guardSandbox -Force | Out-Null
+$savedGuardKey = $GuardKey
+$savedProductKey = $ProductKey
+$GuardKey = $guardSandbox
+$ProductKey = $guardSandbox
+$guardAbsentError = ''
+$guardAbsentRecord = ''
+try {
+$guardAbsentRecord = Save-GuardRecord -CurrentValue (Get-GuardValue)
+[void](Set-DwordValue -Path $guardSandbox -Name $GuardValue -Value 1)
+[void](Restore-Guard -Recorded $guardAbsentRecord)
+} catch { $guardAbsentError = $_.Exception.Message }
+Expect 'an absent guard is recorded and restored (review I4)' $guardAbsentError ''
+Expect 'an absent guard record deletes the value' ($null -eq (Get-RegValue -Path $guardSandbox -Name $GuardValue)) 'True'
+Remove-ItemProperty -Path $guardSandbox -Name $GuardValue -ErrorAction SilentlyContinue
+$guardDwordError = ''
+$guardDwordRecord = ''
+$guardKind = 'missing'
+$guardRestored = -1
+try {
+$guardDwordRecord = Save-GuardRecord -CurrentValue (Get-GuardValue)
+Remove-ItemProperty -Path $guardSandbox -Name $GuardValue -ErrorAction SilentlyContinue
+[void](Set-DwordValue -Path $guardSandbox -Name $GuardValue -Value 1)
+$guardKind = (Get-Item -LiteralPath $guardSandbox).GetValueKind($GuardValue).ToString()
+$guardRestored = [int](Get-RegValue -Path $guardSandbox -Name $GuardValue)
+} catch { $guardDwordError = $_.Exception.Message }
+Expect 'the guard is written as a DWORD (review I8)' ($guardDwordError + '|' + $guardKind) '|DWord'
+Expect 'the guard value stays 1' $guardRestored 1
+$guardNumericError = ''
+$guardNumericKind = 'missing'
+$guardNumericValue = -1
+try {
+[void](Set-DwordValue -Path $guardSandbox -Name $GuardValue -Value 1)
+[void](Restore-Guard -Recorded '0')
+$guardNumericKind = (Get-Item -LiteralPath $guardSandbox).GetValueKind($GuardValue).ToString()
+$guardNumericValue = [int](Get-RegValue -Path $guardSandbox -Name $GuardValue)
+} catch { $guardNumericError = $_.Exception.Message }
+Expect 'a numeric guard record is executed, not only parsed' ($guardNumericError + '|' + $guardNumericKind + '|' + $guardNumericValue) '|DWord|0'
+$guardRestoreOneBody = (Get-Command Invoke-RestoreOne).Definition
+Expect 'restore restores the guard from the record' ($guardRestoreOneBody.Contains('Restore-GuardFromRecord')) 'True'
+$guardUnregisterBody = (Get-Command Invoke-Unregister).Definition
+Expect 'unregister restores the guard through the same helper' ($guardUnregisterBody.Contains('Restore-GuardFromRecord')) 'True'
+$guardApplyBody = (Get-Command Invoke-Apply).Definition
+Expect 'apply sets the guard as a DWORD' ($guardApplyBody.Contains('Set-DwordValue')) 'True'
+Remove-Item -LiteralPath $guardSandbox -Recurse -Force -ErrorAction SilentlyContinue
+$GuardKey = $savedGuardKey
+$ProductKey = $savedProductKey
+
+# 8 consent codes and the consent record
+Expect 'declined unsigned install returns 1602' (Get-ApplyGate -Unsigned -Consent '' -IsAdmin $true) 1602
+Expect 'refused elevation returns 1223' (Get-ApplyGate -Unsigned -Consent '1' -IsAdmin $false) 1223
+Expect 'consented unsigned install passes' (Get-ApplyGate -Unsigned -Consent '1' -IsAdmin $true) 0
+Expect 'signed install passes' (Get-ApplyGate -Consent '' -IsAdmin $true) 0
+Expect 'apply returns 1602 before touching anything' (Invoke-Apply -AllowUnsignedArg -ConsentArg '' -IsAdminArg $true) 1602
+Expect 'apply returns 1223 before touching anything' (Invoke-Apply -AllowUnsignedArg -ConsentArg '1' -IsAdminArg $false) 1223
+$unsignedIndex = $applyBody.IndexOf('if ($AllowUnsignedArg)')
+$consentIndex = $applyBody.IndexOf('$ConsentValue')
+Expect 'consent record is written inside the unsigned branch' (($unsignedIndex -ge 0) -and ($consentIndex -gt $unsignedIndex)) 'True'
+
+# probe stays read only
+$probeBody = (Get-Command Invoke-Probe).Definition
+Expect 'probe writes no registry value' (($probeBody.Contains('Set-StringValue')) -or ($probeBody.Contains('Set-MultiString')) -or ($probeBody.Contains('reg.exe export'))) 'False'
+
+# registry export parsing, utf-16 le with a wrapped hex(7) value
+$fxPath = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{abc}\FxProperties'
+$sfxValue = '{C9453E73-8C5C-4463-9984-AF8BAB2F5447}'
+$mfxValue = '{13AB3EBD-137E-4903-9D89-60BE8277FD17}'
+$exportPath = Join-Path $sandboxRoot 'synthetic.reg'
+$exportLines = New-Object System.Collections.ArrayList
+[void]$exportLines.Add('Windows Registry Editor Version 5.00')
+[void]$exportLines.Add('')
+[void]$exportLines.Add('[' + $fxPath + ']')
+[void]$exportLines.Add((New-Hex7Line -Name ($FxGuid + ',5') -Values @($sfxValue)))
+[void]$exportLines.Add((New-Hex7Line -Name ($FxGuid + ',6') -Values @($mfxValue)))
+[void]$exportLines.Add((New-Hex7Line -Name ($ModeGuid + ',5') -Values @('{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}')))
+[void]$exportLines.Add('')
+[void]$exportLines.Add('[' + $fxPath + '\Subkey]')
+[void]$exportLines.Add((New-Hex7Line -Name ($FxGuid + ',1') -Values @('{99999999-9999-9999-9999-999999999999}')))
+$exportText = $exportLines -join ([string][char]13 + [string][char]10)
+[System.IO.File]::WriteAllText($exportPath, $exportText, [System.Text.Encoding]::Unicode)
+$synthetic = Read-RegBackup -Path $exportPath
+Expect 'synthetic export parses the sfx slot' (@($synthetic.SFX) -join ',') $sfxValue
+Expect 'synthetic export parses the mfx slot' (@($synthetic.MFX) -join ',') $mfxValue
+Expect 'synthetic export ignores subkey values' ($synthetic.ContainsKey('LFX')) 'False'
+Expect 'synthetic export reads only the effect slots' ((@($synthetic.Keys) | Sort-Object) -join ',') 'MFX,SFX'
+Expect 'slot value name is the effect property key' (Get-SlotValueName -SlotName 'EFX') ($FxGuid + ',7')
+Expect 'ladder runs on the synthetic export' (Get-LadderSlot -SlotValues $synthetic) 'MFX'
+Expect 'registry paths are normalised' (ConvertTo-PsPath 'HKEY_LOCAL_MACHINE\SOFTWARE\LibreSpatial') 'HKLM:\SOFTWARE\LibreSpatial'
+Expect 'installer writes no root config file' ($installerText.Contains('build\apo-backup')) 'False'
+
+# 3 target pinning: a pinned id wins over the default device
+$fakeEndpoints = @(
+    (New-Object psobject -Property @{ Id = '{0.0.0.00000000}.{aaaaaaaa-0000-0000-0000-000000000001}'; Guid = '{aaaaaaaa-0000-0000-0000-000000000001}'; Name = 'A'; Default = $true }),
+    (New-Object psobject -Property @{ Id = '{0.0.0.00000000}.{bbbbbbbb-0000-0000-0000-000000000002}'; Guid = '{bbbbbbbb-0000-0000-0000-000000000002}'; Name = 'B'; Default = $false })
+)
+$pinArg = Resolve-TargetEndpoint -EndpointGuidArg '{bbbbbbbb-0000-0000-0000-000000000002}' -EnvironmentValue '{aaaaaaaa-0000-0000-0000-000000000001}' -Endpoints $fakeEndpoints
+Expect 'pinned endpoint wins over the default' $pinArg.Endpoint.Name 'B'
+Expect 'command line pinning wins over the environment' $pinArg.Source 'command line'
+$pinEnv = Resolve-TargetEndpoint -EnvironmentValue '{0.0.0.00000000}.{bbbbbbbb-0000-0000-0000-000000000002}' -Endpoints $fakeEndpoints
+Expect 'TARGET_ENDPOINT pins the device through its full id' $pinEnv.Endpoint.Name 'B'
+Expect 'environment pinning is named in the choice' $pinEnv.Source 'TARGET_ENDPOINT'
+$pinDefault = Resolve-TargetEndpoint -Endpoints $fakeEndpoints
+Expect 'unpinned install follows the default device' $pinDefault.Endpoint.Name 'A'
+$pinMissing = Resolve-TargetEndpoint -EndpointGuidArg '{cccccccc-0000-0000-0000-000000000003}' -Endpoints $fakeEndpoints
+Expect 'an unknown pin reports no target' ([bool]$pinMissing.Endpoint) 'False'
+
+# 9 mode set value, journal order and the restart guard
+Expect 'mode set value is the signed off guid' $ModeSetValue '{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'
+Expect 'mode set value name is the mode property key' (Get-ModeSetValueName -SlotName 'EFX') ($ModeGuid + ',7')
+$modeThrow = 'no throw'
+try { [void](Get-ModeSetValueName -SlotName 'BOGUS') } catch { $modeThrow = 'threw' }
+Expect 'mode set value name rejects an unknown slot' $modeThrow 'threw'
+Expect 'mode presence is false without a key' (Get-ModeSetPresent -FxKey '' -SlotName 'EFX') 'False'
+Expect 'mode presence reads the mode property name' (((Get-Command Get-ModeSetPresent).Definition).Contains('Get-ModeSetValueName')) 'True'
+$modeReadIndex = $applyBody.IndexOf('Get-ModeSetPresent')
+$backupCallIndex = $applyBody.IndexOf('Save-Backup -Root')
+Expect 'apply reads the mode value before the backup' (($modeReadIndex -ge 0) -and ($backupCallIndex -gt $modeReadIndex)) 'True'
+Expect 'apply passes mode presence to the backup' ($applyBody.Contains('-ModePresent $modePresent')) 'True'
+Expect 'apply writes the mode value only when absent' (($applyBody.Contains('if (-not $modePresent)')) -and ($applyBody.Contains('Set-MultiString -Path $fxKey -Name $modeName'))) 'True'
+Expect 'apply journals the mode value for undo' ($applyBody.Contains("Kind = 'mode'")) 'True'
+Expect 'apply journals the dll name and path for undo' (($applyBody.Contains('$DllNameValue; Value')) -and ($applyBody.Contains('$DllPathValue; Value'))) 'True'
+Expect 'apply refuses a pinned slot that holds no effect' ($applyBody.Contains('holds no effect')) 'True'
+Expect 'apply sets the config folder acl' ($applyBody.Contains('Set-FolderAcl -Path $ConfigDir -Spec (Get-ConfigAclSpec)')) 'True'
+Expect 'apply sets the logs folder acl' ($applyBody.Contains('Set-FolderAcl -Path $LogDir -Spec (Get-LogsAclSpec)')) 'True'
+Expect 'apply guards the config path against a reparse point' ($applyBody.Contains('Assert-NoReparsePoint -Path $ConfigDir')) 'True'
+$finallyIndex = $applyBody.IndexOf('finally {')
+$applyRestartIndex = $applyBody.LastIndexOf('Restart-AudioService')
+Expect 'apply restarts the service from the finally block' (($finallyIndex -ge 0) -and ($applyRestartIndex -gt $finallyIndex)) 'True'
+Expect 'apply restarts only after a write' ($applyBody.Contains('if ($journal.Count -gt 0)')) 'True'
+$undoBody = (Get-Command Undo-Journal).Definition
+Expect 'undo removes a journaled mode value' (($undoBody.Contains("'mode'")) -and ($undoBody.Contains('Remove-Value'))) 'True'
+$restoreBody = (Get-Command Invoke-RestoreOne).Definition
+Expect 'restore drops the mode value it added' (($restoreBody.Contains('modePresent')) -and ($restoreBody.Contains('Get-ModeSetValueName'))) 'True'
+$reparseError = ''
+try { Assert-NoReparsePoint -Path $sandboxRoot } catch { $reparseError = $_.Exception.Message }
+Expect 'reparse point check passes a clean path' $reparseError ''
+Expect 'reparse point check looks for the attribute' (((Get-Command Assert-NoReparsePoint).Definition).Contains('ReparsePoint')) 'True'
+
+# 9b a slot that holds exactly one CLSID, under the strict mode RunAction uses (review I1)
+$strictRoot = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+$strictFxKey = Join-Path $strictRoot 'FxProperties'
+New-Item -Path $strictFxKey -Force | Out-Null
+New-ItemProperty -Path $strictFxKey -Name (Get-SlotValueName -SlotName 'LFX') -PropertyType MultiString -Value @('{11111111-2222-3333-4444-555555555555}') -Force | Out-Null
+$runActionText = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Path $Script -Parent) 'wix\RunAction.ps1'))
+Expect 'run action turns strict mode on for the installer' ($runActionText.Contains('Set-StrictMode -Version Latest')) 'True'
+Set-StrictMode -Version Latest
+$strictSlotError = ''
+$strictSlot = $null
+try { $strictSlot = Get-SlotValues -FxKey $strictFxKey -SlotName 'LFX' } catch { $strictSlotError = $_.Exception.Message }
+Set-StrictMode -Off
+Remove-Item -Path $strictRoot -Recurse -Force -ErrorAction SilentlyContinue
+Expect 'a slot holding one CLSID survives strict mode (review I1)' $strictSlotError ''
+Expect 'a single slot value is still returned as an array' (@($strictSlot).Count) 1
+# 9c every custom action runs the 64-bit PowerShell (review I2)
+$productWxs = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Path $Script -Parent) 'wix\Product.wxs'))
+$systemFolderUses = ([regex]::Matches($productWxs, '\[SystemFolder\]')).Count
+Expect 'the package never uses the 32-bit SystemFolder' $systemFolderUses 0
+$system64Uses = ([regex]::Matches($productWxs, '\[System64Folder\]')).Count
+Expect 'every custom action uses System64Folder' $system64Uses 8
+
+# 10 backup path shape, collision suffix and an unbound timestamp
+$stampRoot = Join-Path $sandboxRoot 'stamp-probe'
+$utcStamp = New-Object System.DateTime(2026, 1, 2, 3, 4, 5, [System.DateTimeKind]::Utc)
+$stampFirst = New-BackupPath -Root $stampRoot -DeviceKey 'dev' -When $utcStamp
+Expect 'backup path uses the device key and a utc stamp' $stampFirst ($stampRoot + '\dev\20260102T030405Z')
+[void][System.IO.Directory]::CreateDirectory($stampFirst)
+$stampSecond = New-BackupPath -Root $stampRoot -DeviceKey 'dev' -When $utcStamp
+Expect 'backup path never reuses an existing folder' $stampSecond ($stampRoot + '\dev\20260102T030405Z-1')
+$stampError = ''
+try { [void](New-BackupPath -Root $stampRoot -DeviceKey 'dev-two') } catch { $stampError = $_.Exception.Message }
+Expect 'backup path accepts an unbound timestamp' $stampError ''
+
+# 11 backup state records the mode presence
+$script:privateCalls = 0
+function Set-PrivateFolderAcl { param([string]$Path) $script:privateCalls = $script:privateCalls + 1 }
+$stateError = ''
+$statePath = ''
+try { $statePath = Save-Backup -Root (Join-Path $sandboxRoot 'state-backup') -DeviceKey 'abc' -FxKey '' -SlotName 'MFX' -SlotValues @{ MFX = @('{2222}') } -ModePresent $false } catch { $stateError = $_.Exception.Message }
+Expect 'backup state is written next to the export' $stateError ''
+if ($stateError -eq '') {
+$stateJson = Get-Content -LiteralPath (Join-Path $statePath 'state.json') -Raw | ConvertFrom-Json
+Expect 'backup state records the mode presence' ([bool]$stateJson.modePresent) 'False'
+Expect 'backup state records the chosen slot' $stateJson.slot 'MFX'
+Expect 'backup state records the device' $stateJson.device 'abc'
+Expect 'backup state keeps the displaced value' (@($stateJson.values.MFX) -join ',') '{2222}'
+}
+Expect 'backup narrows the folder acl' $script:privateCalls 1
+$stateDefaultError = ''
+$stateDefault = ''
+try { $stateDefault = Save-Backup -Root (Join-Path $sandboxRoot 'state-backup-default') -DeviceKey 'def' -FxKey '' -SlotName 'SFX' -SlotValues @{ SFX = @('{5555}') } } catch { $stateDefaultError = $_.Exception.Message }
+Expect 'backup state defaults without an explicit mode presence' $stateDefaultError ''
+if ($stateDefaultError -eq '') {
+$stateDefaultJson = Get-Content -LiteralPath (Join-Path $stateDefault 'state.json') -Raw | ConvertFrom-Json
+Expect 'backup state defaults the mode presence to true' ([bool]$stateDefaultJson.modePresent) 'True'
+}
+
+# 12 apply refuses a pinned slot with nothing in it, without writing
+function Get-Endpoints {
+    return @((New-Object psobject -Property @{ Id = '{0.0.0.00000000}.{deadbeef-0000-0000-0000-000000000000}'; Guid = '{deadbeef-0000-0000-0000-000000000000}'; Name = 'fake'; Default = $true; FxKey = 'HKCU:\Software\LibreSpatialTest\__absent__' }))
+}
+$pinnedRefusal = Invoke-Apply -SlotArg 'EFX' -ApplyArg -IsAdminArg $true
+Expect 'apply refuses a pinned empty slot before any write' $pinnedRefusal 1
+
+# 12b the product folders are created and protected before the installer writes (review I3)
+$productRoot = Join-Path $sandboxRoot 'product-root'
+$productBackup = Join-Path $sandboxRoot 'product-backup'
+$productApo = Join-Path $sandboxRoot 'product-apo'
+$productError = ''
+try { Initialize-ProductFolders -Root $productRoot -Backup $productBackup -Apo $productApo } catch { $productError = $_.Exception.Message }
+Expect 'the product folders are created before any write (review I3)' (($productError -eq '') -and ([System.IO.Directory]::Exists($productRoot)) -and ([System.IO.Directory]::Exists($productBackup)) -and ([System.IO.Directory]::Exists($productApo))) 'True'
+if ($productError -eq '') {
+foreach ($productFolder in @($productRoot, $productBackup, $productApo)) {
+$productAcl = Get-Acl -LiteralPath $productFolder
+Expect ('the folder acl is protected: ' + (Split-Path -Leaf $productFolder)) ([bool]$productAcl.AreAccessRulesProtected) 'True'
+$productRules = @($productAcl.Access | Where-Object { -not $_.IsInherited } | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value })
+Expect ('only SYSTEM and Administrators keep full control: ' + (Split-Path -Leaf $productFolder)) ((@($productRules | Sort-Object) -join ',') -eq 'S-1-5-18,S-1-5-32-544') 'True'
+}
+}
+$refusedOwner = ''
+try { Assert-AdminFolderOwner -Path $productRoot -OwnerSid 'S-1-5-32-545' } catch { $refusedOwner = $_.Exception.Message }
+Expect 'a folder owned by a user is refused (review I3)' ($refusedOwner.Contains('not owned by SYSTEM or Administrators')) 'True'
+$acceptedOwner = ''
+try { Assert-AdminFolderOwner -Path $productRoot -OwnerSid 'S-1-5-18' } catch { $acceptedOwner = $_.Exception.Message }
+Expect 'a folder owned by SYSTEM is accepted' $acceptedOwner ''
+foreach ($productFolder in @($productRoot, $productBackup, $productApo)) {
+    if ([System.IO.Directory]::Exists($productFolder)) {
+        try { Set-FolderAcl -Path $productFolder -Spec 'S-1-5-32-545:FullControl' } catch { }
+    }
+}
+Remove-Item -LiteralPath $productRoot, $productBackup, $productApo -Recurse -Force -ErrorAction SilentlyContinue
+$applyFolderBody = (Get-Command Invoke-Apply).Definition
+Expect 'apply prepares the product folders before it writes' (($applyFolderBody.Contains('Initialize-ProductFolders')) -and ($applyFolderBody.IndexOf('Initialize-ProductFolders') -lt $applyFolderBody.IndexOf('Save-Backup'))) 'True'
+
+# 13 repoint moves the install record to a new dll without touching the slot
+$repointBody = (Get-Command Invoke-Repoint).Definition
+$keyBody = (Get-Command Remove-ProductKey).Definition
+$unregisterBody = (Get-Command Invoke-Unregister).Definition
+Expect 'repoint is dispatched by the action switch' ($installerText.Contains("'Repoint'")) 'True'
+Expect 'repoint registers through the installed dll helper' ($repointBody.Contains('Register-InstalledDll')) 'True'
+Expect 'repoint points the record at the new dll' (($repointBody.Contains('$DllNameValue')) -and ($repointBody.Contains('$DllPathValue')) -and ($repointBody.Contains('Format-OriginalRecord'))) 'True'
+Expect 'repoint never writes a slot value' ($repointBody.Contains('Set-MultiString')) 'False'
+$repointGateIndex = $repointBody.IndexOf('Get-ApplyGate')
+$repointReadIndex = $repointBody.IndexOf('Get-OriginalRecords')
+Expect 'repoint gates before it reads the record' (($repointGateIndex -ge 0) -and ($repointGateIndex -lt $repointReadIndex)) 'True'
+Expect 'repoint restarts before it verifies' (($repointBody.IndexOf('Restart-AudioService') -ge 0) -and ($repointBody.IndexOf('Restart-AudioService') -lt $repointBody.IndexOf('Invoke-Verify'))) 'True'
+Expect 'repoint never rolls back the clsid registration' ($repointBody.Contains('Undo-Journal')) 'False'
+Expect 'repoint refuses without an install record' (((Get-Command Resolve-RepointRecord).Definition).Contains('a fresh install uses Apply')) 'True'
+Expect 'the key deletion is guarded by our own subkey' ($keyBody.Contains('$ProductSubKey')) 'True'
+Expect 'the record subkey goes before the product key' (($keyBody.IndexOf('$RecordPrefix') -ge 0) -and ($keyBody.IndexOf('$RecordPrefix') -lt $keyBody.LastIndexOf('reg.exe delete'))) 'True'
+Expect 'unregister deletes the key after the values' ($unregisterBody.IndexOf('Remove-ProductKey') -gt $unregisterBody.IndexOf('Remove-Value -Path $ProductKey -Name $GuardValue')) 'True'
+Expect 'unregister warns instead of failing on a denied delete' ($unregisterBody.Contains('could not delete')) 'True'
+Expect 'the journal deletes the key on rollback' (((Get-Command Undo-Journal).Definition).Contains('Remove-ProductKey')) 'True'
+
+$repointClsid = '{7F3C1A52-9B21-4A11-8E5E-2C44911D6AE0}'
+$repointKey = '{aaaaaaaa-0000-0000-0000-000000000001}'
+$repointRecord = Format-OriginalRecord -SlotName 'MFX' -Displaced '{2222}' -BackupPath 'C:\ProgramData\LibreSpatial\backup\abc\20240102T030405Z' -DllName 'LibreSpatialApo-1.0.0.0.dll' -FxKey 'HKLM:\X\FxProperties'
+$repointDll = Join-Path $ApoDir 'LibreSpatialApo-1.2.3.4.dll'
+[void][System.IO.Directory]::CreateDirectory($ApoDir)
+[System.IO.File]::WriteAllText($repointDll, 'offline stub')
+$script:repointRecords = New-Object 'System.Collections.Specialized.OrderedDictionary'
+$script:repointRegistered = New-Object System.Collections.ArrayList
+$script:repointWrites = New-Object System.Collections.ArrayList
+$script:repointSlotWrites = New-Object System.Collections.ArrayList
+$script:repointVerify = 0
+$script:repointRestarts = 0
+$script:repointNoRestart = $null
+function Get-OriginalRecords { return $script:repointRecords }
+function Get-SlotValues { param([string]$FxKey, [string]$SlotName) return @($repointClsid) }
+function Register-InstalledDll { param([string]$Path) [void]$script:repointRegistered.Add($Path) }
+function Set-StringValue { param([string]$Path, [string]$Name, $Value) [void]$script:repointWrites.Add($Name + '=' + $Value) }
+function Set-MultiString { param([string]$Path, [string]$Name, $Values) [void]$script:repointSlotWrites.Add($Name) }
+function Invoke-Verify { param([string]$ClsidArg) $script:repointVerify = $script:repointVerify + 1 }
+function Restart-AudioService { param([switch]$NoRestart) $script:repointRestarts = $script:repointRestarts + 1; $script:repointNoRestart = [bool]$NoRestart }
+
+$repointUnsigned = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -AllowUnsignedArg -ConsentArg '' -IsAdminArg $true
+Expect 'repoint declined unsigned returns 1602' $repointUnsigned 1602
+$repointElevation = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -AllowUnsignedArg -ConsentArg '1' -IsAdminArg $false
+Expect 'repoint refused elevation returns 1223' $repointElevation 1223
+Expect 'a refused repoint registers nothing' $script:repointRegistered.Count 0
+Expect 'a refused repoint writes nothing' $script:repointWrites.Count 0
+
+$repointNoRecord = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -IsAdminArg $true
+Expect 'repoint without a record is refused' $repointNoRecord 1
+Expect 'repoint without a record registers nothing' $script:repointRegistered.Count 0
+
+$script:repointRecords[$repointKey] = $repointRecord
+$repointDryRun = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -IsAdminArg $true
+Expect 'repoint is a dry run without -Apply' $repointDryRun 0
+Expect 'the repoint dry run registers nothing' $script:repointRegistered.Count 0
+Expect 'the repoint dry run writes nothing' $script:repointWrites.Count 0
+Expect 'the repoint dry run restarts nothing' $script:repointRestarts 0
+
+$repointApplied = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -ApplyArg -IsAdminArg $true
+Expect 'repoint applies cleanly' $repointApplied 0
+Expect 'repoint registers the new dll once' $script:repointRegistered.Count 1
+Expect 'repoint registers the given path' ([string]$script:repointRegistered[0]) $repointDll
+$repointWriteText = $script:repointWrites -join ';'
+Expect 'repoint writes the new dll name' ($repointWriteText.Contains('ApoDllName=LibreSpatialApo-1.2.3.4.dll')) 'True'
+Expect 'repoint writes the new dll path' ($repointWriteText.Contains('ApoDllPath=' + $repointDll)) 'True'
+Expect 'repoint never writes the slot' $script:repointSlotWrites.Count 0
+Expect 'repoint restarts once after a write' $script:repointRestarts 1
+Expect 'repoint verifies after a write' $script:repointVerify 1
+$repointRecordText = [string](@($script:repointWrites | Where-Object { ([string]$_).StartsWith('OriginalAPO\') })[0])
+$repointRecordAfter = Read-OriginalRecord -Text $repointRecordText.Substring($repointRecordText.IndexOf('=') + 1)
+Expect 'repoint keeps the slot in the record' $repointRecordAfter.slot 'MFX'
+Expect 'repoint moves the record to the new dll' $repointRecordAfter.dll 'LibreSpatialApo-1.2.3.4.dll'
+Expect 'repoint keeps the displaced value in the record' $repointRecordAfter.displaced '{2222}'
+
+$script:repointRestarts = 0
+$repointQuiet = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -ApplyArg -NoRestartArg -IsAdminArg $true
+Expect 'repoint honours -NoRestart' $script:repointQuiet 0
+Expect 'repoint names the quiet restart' $script:repointNoRestart 'True'
+
+function Get-SlotValues { param([string]$FxKey, [string]$SlotName) return @('{99999999-9999-9999-9999-999999999999}') }
+$script:repointRegistered.Clear()
+$repointForeign = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -ApplyArg -IsAdminArg $true
+Expect 'repoint refuses a slot that is not ours' $repointForeign 1
+Expect 'the foreign slot refusal registers nothing' $script:repointRegistered.Count 0
+
+function Get-SlotValues { param([string]$FxKey, [string]$SlotName) return @($repointClsid) }
+function Invoke-Verify { param([string]$ClsidArg) throw 'verify failed: forced' }
+$script:repointRestarts = 0
+$repointVerifyFailed = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -ApplyArg -IsAdminArg $true
+Expect 'a failed verify fails the repoint' $repointVerifyFailed 1
+Expect 'a failed verify still restarted the service' $script:repointRestarts 1
+function Invoke-Verify { param([string]$ClsidArg) $script:repointVerify = $script:repointVerify + 1 }
+
+# 13b verify follows the repoint, a failed repoint is undone (review I5/I6)
+$verifyDefinition = @($ast.FindAll({ param($node) ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($node.Name -eq 'Invoke-Verify') }, $true))[0]
+Invoke-Expression $verifyDefinition.Extent.Text
+$i5Key = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+New-Item -Path $i5Key -Force | Out-Null
+$i5SavedKey = $ProductKey
+$i5SavedApo = $ApoDir
+$i5ApoDir = Join-Path $sandboxRoot 'verify-apo'
+$i5Elsewhere = Join-Path $sandboxRoot 'verify-elsewhere'
+[void][System.IO.Directory]::CreateDirectory($i5ApoDir)
+[void][System.IO.Directory]::CreateDirectory($i5Elsewhere)
+$i5DllName = 'LibreSpatialApo-1.2.3.4.dll'
+$i5ElsewhereDll = Join-Path $i5Elsewhere $i5DllName
+[System.IO.File]::WriteAllText($i5ElsewhereDll, 'offline stub')
+$i5RecordText = Format-OriginalRecord -SlotName 'MFX' -Displaced '{2222}' -BackupPath 'C:\ProgramData\LibreSpatial\backup\i5\1' -DllName $i5DllName -FxKey 'HKLM:\X\FxProperties'
+$i5Records = New-Object 'System.Collections.Specialized.OrderedDictionary'
+$i5Records[$repointKey] = $i5RecordText
+function Get-OriginalRecords { return $i5Records }
+$ProductKey = $i5Key
+$ApoDir = $i5ApoDir
+$i5Sub = $i5Key.Substring(5).TrimStart('\')
+$i5Handle = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($i5Sub, $true)
+$i5Handle.SetValue('ApoDllPath', $i5ElsewhereDll, [Microsoft.Win32.RegistryValueKind]::String)
+$i5Handle.Close()
+$i5Error = ''
+try { Invoke-Verify -ClsidArg $repointClsid } catch { $i5Error = $_.Exception.Message }
+Expect 'verify looks where the repoint registered the dll (review I5)' $i5Error ''
+[void](Remove-Value -Path $i5Key -Name 'ApoDllPath')
+$i5FallbackError = ''
+try { Invoke-Verify -ClsidArg $repointClsid } catch { $i5FallbackError = $_.Exception.Message }
+Expect 'verify still looks in the install directory without a record' ($i5FallbackError -like '*registered DLL is missing*') 'True'
+$i5MissingPath = Join-Path $i5Elsewhere 'nested\LibreSpatialApo-1.2.3.4.dll'
+$i5Handle = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($i5Sub, $true)
+$i5Handle.SetValue('ApoDllPath', $i5MissingPath, [Microsoft.Win32.RegistryValueKind]::String)
+$i5Handle.Close()
+$i5MissingError = ''
+try { Invoke-Verify -ClsidArg $repointClsid } catch { $i5MissingError = $_.Exception.Message }
+Expect 'verify reports a recorded dll path that is missing' ($i5MissingError -like '*nested*') 'True'
+$ProductKey = $i5SavedKey
+$ApoDir = $i5SavedApo
+Remove-Item -LiteralPath $i5Key -Recurse -Force -ErrorAction SilentlyContinue
+
+$i6PriorDllName = 'LibreSpatialApo-1.0.0.0.dll'
+$i6PriorDllPath = 'C:\Program Files\LibreSpatial\apo\LibreSpatialApo-1.0.0.0.dll'
+$i6PriorRecordText = Format-OriginalRecord -SlotName 'MFX' -Displaced '{2222}' -BackupPath 'C:\ProgramData\LibreSpatial\backup\i5\1' -DllName $i6PriorDllName -FxKey 'HKLM:\X\FxProperties'
+$i6Records = New-Object 'System.Collections.Specialized.OrderedDictionary'
+$i6Records[$repointKey] = $i6PriorRecordText
+function Get-OriginalRecords { return $i6Records }
+$script:i6Unregistered = New-Object System.Collections.ArrayList
+$script:i6Values = New-Object 'System.Collections.Specialized.OrderedDictionary'
+$script:i6Values['ApoDllName'] = $i6PriorDllName
+$script:i6Values['ApoDllPath'] = $i6PriorDllPath
+function Get-RegValue { param([string]$Path, [string]$Name) if ($script:i6Values.Contains($Name)) { return $script:i6Values[$Name] } return $null }
+function Remove-Value { param([string]$Path, [string]$Name) [void]$script:i6Values.Remove($Name); return $true }
+function Unregister-ApoDll { param([string]$InstallDir, [string]$DllName) [void]$script:i6Unregistered.Add([string]$DllName); return 'unregistered' }
+function Invoke-Verify { param([string]$ClsidArg) throw 'verify failed: forced' }
+$i6WritesStart = $script:repointWrites.Count
+$i6Code = Invoke-Repoint -DllPathArg $repointDll -ClsidArg $repointClsid -ApplyArg -IsAdminArg $true
+Expect 'a failed repoint fails (review I6)' $i6Code 1
+Expect 'a failed repoint unregisters the new dll' ($script:i6Unregistered.Count) 1
+Expect 'a failed repoint unregisters the repointed dll' ([string]$script:i6Unregistered[0]) 'LibreSpatialApo-1.2.3.4.dll'
+$i6NewWrites = @($script:repointWrites | Select-Object -Skip $i6WritesStart)
+$i6Text = $i6NewWrites -join ';'
+Expect 'a failed repoint restores the previous dll name' ($i6Text.Contains('ApoDllName=' + $i6PriorDllName)) 'True'
+Expect 'a failed repoint restores the previous dll path' ($i6Text.Contains('ApoDllPath=' + $i6PriorDllPath)) 'True'
+$i6RecordWrites = @($i6NewWrites | Where-Object { ([string]$_).StartsWith('OriginalAPO\') })
+$i6Restored = [string]$i6RecordWrites[$i6RecordWrites.Count - 1]
+Expect 'a failed repoint restores the previous record' ($i6Restored.Substring($i6Restored.IndexOf('=') + 1)) $i6PriorRecordText
+
+# 13c the upgrade schedule matches its comment and the installer document (review I7)
+$productWxsPath = Join-Path (Split-Path -Path $Script -Parent) 'wix\Product.wxs'
+$productWxsText = [System.IO.File]::ReadAllText($productWxsPath)
+Expect 'the major upgrade runs at InstallInitialize (review I7)' ($productWxsText.Contains('Schedule="afterInstallInitialize"')) 'True'
+$upgradeIndex = $productWxsText.IndexOf('<MajorUpgrade')
+$upgradeLead = ''
+if ($upgradeIndex -gt 400) { $upgradeLead = $productWxsText.Substring($upgradeIndex - 400, 400) } elseif ($upgradeIndex -ge 0) { $upgradeLead = $productWxsText.Substring(0, $upgradeIndex) }
+Expect 'the major upgrade comment names its schedule' ($upgradeLead.Contains('afterInstallInitialize')) 'True'
+Expect 'the major upgrade comment no longer claims late removal' ($upgradeLead.Contains('after the new one is in place')) 'False'
+$installDocText = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Path $Script -Parent) '..\docs\INSTALL.md'))
+Expect 'the install document names the upgrade schedule' ($installDocText.Contains('afterInstallInitialize')) 'True'
+
+# 14 unregister deletes our own key last and a refused delete still restarts
+$repointForeignError = ''
+try { [void](Remove-ProductKey -Path 'HKLM:\SOFTWARE\SomethingElse') } catch { $repointForeignError = $_.Exception.Message }
+Expect 'the key deletion refuses a foreign key' ($repointForeignError -like '*not ours*') 'True'
+
+$script:unregisterOrder = New-Object System.Collections.ArrayList
+$script:keyOutcome = 'deleted'
+function Get-OriginalRecords {
+    $d = New-Object 'System.Collections.Specialized.OrderedDictionary'
+    $d[$repointKey] = $repointRecord
+    return $d
+}
+function Unregister-ApoDll { param([string]$InstallDir, [string]$DllName) return 'removed' }
+function Remove-AttributedClsid { param([string]$ClsidArg) [void]$script:unregisterOrder.Add('clsid'); return 'removed' }
+function Get-RegValue { param([string]$Path, [string]$Name) return $null }
+function Restore-Guard { param([string]$Recorded) [void]$script:unregisterOrder.Add('guard') }
+function Remove-Value { param([string]$Path, [string]$Name) [void]$script:unregisterOrder.Add('value'); return $true }
+function Remove-ProductKey { param([string]$Path) [void]$script:unregisterOrder.Add('key'); return $script:keyOutcome }
+function Restart-AudioService { param([switch]$NoRestart) [void]$script:unregisterOrder.Add('restart') }
+
+$unregisterCode = Invoke-Unregister -ClsidArg $repointClsid -ApplyArg
+Expect 'a completed unregister returns success' $unregisterCode 0
+Expect 'the key deletion is the last write' ([string]$script:unregisterOrder[$script:unregisterOrder.Count - 2]) 'key'
+Expect 'the restart is the last step' ([string]$script:unregisterOrder[$script:unregisterOrder.Count - 1]) 'restart'
+
+$script:unregisterOrder.Clear()
+$script:keyOutcome = 'denied'
+$deniedCode = Invoke-Unregister -ClsidArg $repointClsid -ApplyArg
+Expect 'a denied key deletion still returns success' $deniedCode 0
+Expect 'a denied key deletion still attempts the delete' ($script:unregisterOrder.Contains('key')) 'True'
+Expect 'a denied key deletion still restarts' ($script:unregisterOrder.Contains('restart')) 'True'
+
+# 15 the audio restart waits for the service to stop and reports a failed start (review I9)
+$i9Log = New-Object System.Collections.ArrayList
+$i9States = New-Object System.Collections.ArrayList
+$i9StartExit = 0
+$i9AlwaysRunning = $false
+function Invoke-Sc { param([string[]]$Arguments) [void]$i9Log.Add([string]$Arguments[0]); if ($Arguments[0] -eq 'start') { return $i9StartExit }; return 0 }
+function Get-AudioServiceState { [void]$i9Log.Add('query'); if ($i9AlwaysRunning) { return 'RUNNING' }; if ($i9States.Count -gt 0) { $next = [string]$i9States[0]; $i9States.RemoveAt(0); return $next }; return 'STOPPED' }
+function Start-Sleep { param([int]$Milliseconds) }
+$i9RestartNode = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Restart-AudioService' }, $true))
+Expect 'the installer defines the restart step' ($i9RestartNode.Count) 1
+if ($i9RestartNode.Count -eq 1) { Invoke-Expression $i9RestartNode[0].Extent.Text }
+
+$i9States.Add('STOP_PENDING')
+$i9States.Add('STOPPED')
+$i9Ran = $true
+try { Restart-AudioService } catch { $i9Ran = $false }
+Expect 'the restart completes' $i9Ran 'True'
+Expect 'the restart stops, waits until the service is STOPPED, then starts' (($i9Log -join ',') -eq 'stop,query,query,start') 'True'
+
+$i9States.Clear()
+$i9AlwaysRunning = $true
+$i9WaitError = ''
+try { [void](Wait-AudioServiceStopped -TimeoutSeconds 1) } catch { $i9WaitError = $_.Exception.Message }
+$i9AlwaysRunning = $false
+Expect 'a service that never stops is an error' ($i9WaitError -like '*did not stop*') 'True'
+
+$i9Log.Clear()
+$i9States.Clear()
+$i9StartExit = 5
+$i9StartError = ''
+try { Restart-AudioService } catch { $i9StartError = $_.Exception.Message }
+Expect 'a failed start is an error' ($i9StartError -like '*failed to start*') 'True'
+$i9StartExit = 0
+
+# 16 the package ships the updater and refuses to build without every output (review U1)
+$u1Required = @(
+    @{ Id = 'UpdaterExe'; Component = 'CmpUpdaterExe'; Source = 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.exe' },
+    @{ Id = 'UpdaterExeDll'; Component = 'CmpUpdaterExeDll'; Source = 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.dll' },
+    @{ Id = 'UpdaterDeps'; Component = 'CmpUpdaterDeps'; Source = 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.deps.json' },
+    @{ Id = 'UpdaterRuntimeConfig'; Component = 'CmpUpdaterRuntimeConfig'; Source = 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.runtimeconfig.json' },
+    @{ Id = 'UpdaterLib'; Component = 'CmpUpdaterLib'; Source = 'app\LibreSpatial.Updater\bin\Release\net10.0\LibreSpatial.Updater.dll' }
+)
+foreach ($u1Entry in $u1Required) {
+    Expect ('the msi ships ' + $u1Entry.Id) (($productWxsText.Contains('Id="' + $u1Entry.Id + '"')) -and ($productWxsText.Contains('Source="' + $u1Entry.Source + '"'))) 'True'
+    Expect ('the feature installs ' + $u1Entry.Component) ($productWxsText.Contains('<ComponentRef Id="' + $u1Entry.Component + '" />')) 'True'
+}
+$u1BuildText = [System.IO.File]::ReadAllText((Join-Path (Split-Path -Path $Script -Parent) '..\installer\wix\build.ps1'))
+foreach ($u1Path in @('app\LibreSpatial.Tray\bin\Release\net10.0-windows\LibreSpatialTray.dll', 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.exe', 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.dll', 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.deps.json', 'app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.runtimeconfig.json', 'app\LibreSpatial.Updater\bin\Release\net10.0\LibreSpatial.Updater.dll')) {
+    Expect ('build.ps1 requires ' + (Split-Path -Leaf $u1Path)) ($u1BuildText.Contains($u1Path)) 'True'
+}
+
+# 17 apply records the endpoint guid the package reads back on an upgrade (review U2)
+$u2SetNode = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-StringValue' }, $true))
+if ($u2SetNode.Count -eq 1) { Invoke-Expression $u2SetNode[0].Extent.Text }
+$u2KeyPath = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+[void](New-Item -Path $u2KeyPath -Force)
+$u2Journal = New-Object System.Collections.ArrayList
+$u2Error = ''
+try { Write-EndpointValue -Path $u2KeyPath -Name 'EndpointGuid' -Value '{deadbeef-0000-0000-0000-000000000000}' -Journal $u2Journal } catch { $u2Error = $_.Exception.Message }
+$u2Stored = (Get-ItemProperty -Path $u2KeyPath -Name 'EndpointGuid' -ErrorAction SilentlyContinue).EndpointGuid
+Expect 'apply records the endpoint guid' (($u2Error -eq '') -and ([string]$u2Stored -eq '{deadbeef-0000-0000-0000-000000000000}') -and ($u2Journal.Count -eq 1)) 'True'
+$u2PropertyIndex = $productWxsText.IndexOf('<Property Id="TARGET_ENDPOINT"')
+$u2KeyIndex = $productWxsText.IndexOf('Key="SOFTWARE\LibreSpatial"', [Math]::Max($u2PropertyIndex, 0))
+$u2NameIndex = $productWxsText.IndexOf('Name="EndpointGuid"', [Math]::Max($u2PropertyIndex, 0))
+Expect 'the package reads the endpoint guid from the install record' (($u2PropertyIndex -ge 0) -and ($u2KeyIndex -gt $u2PropertyIndex) -and ($u2NameIndex -gt $u2KeyIndex)) 'True'
+$u2LaunchIndex = $productWxsText.IndexOf('Condition="TARGET_ENDPOINT OR Installed OR REMOVE"')
+$u2MessageEnd = $productWxsText.IndexOf('/>', [Math]::Max($u2LaunchIndex, 0))
+$u2MessageText = ''
+if (($u2LaunchIndex -ge 0) -and ($u2MessageEnd -gt $u2LaunchIndex)) { $u2MessageText = $productWxsText.Substring($u2LaunchIndex, $u2MessageEnd - $u2LaunchIndex) }
+Expect 'the launch message names the install record' ($u2MessageText.Contains('the install record')) 'True'
+Expect 'apply writes the endpoint guid through the helper' ((Get-Command Invoke-Apply).Definition.Contains('Write-EndpointValue')) 'True'
+Remove-Item -Path $u2KeyPath -Recurse -Force -ErrorAction SilentlyContinue
+
+# 18 the package compiles from this tree and a failed apply puts the guard back (review WP10)
+# The WiX compiler rejects a RegistrySearch without a type and a generated component that holds
+# more than one file. Both of those passed this check while it only read the text.
+$u3SearchMatch = [regex]::Match($productWxsText, '<RegistrySearch[^>]*Id="TargetEndpointReg"[^>]*/>')
+Expect 'the endpoint registry search declares its type' ($u3SearchMatch.Success -and $u3SearchMatch.Value.Contains('Type="raw"')) 'True'
+$u3Blocks = [regex]::Matches($productWxsText, '(?s)<Component\b[^>]*Guid="\*"[^>]*>.*?</Component>')
+$u3Multi = 0
+foreach ($u3Block in $u3Blocks) {
+    if (([regex]::Matches($u3Block.Value, '<File\b')).Count -gt 1) { $u3Multi++ }
+}
+Expect 'no generated component holds more than one file' $u3Multi 0
+foreach ($u3Name in @('Get-RegValue', 'Set-DwordValue', 'Set-StringValue', 'Remove-Value', 'Restore-Guard', 'Remove-ProductKey', 'Undo-Journal')) {
+    $u3Node = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $u3Name }, $true))
+    if ($u3Node.Count -eq 1) { Invoke-Expression $u3Node[0].Extent.Text }
+}
+# Only the guard branch is under test here; the product key lives in HKLM in real use.
+function Remove-ProductKey { param([string]$Path) return 'test' }
+$u3Guard = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+$u3Product = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+[void](New-Item -Path $u3Guard -Force)
+[void](New-Item -Path $u3Product -Force)
+$u3SavedGuard = $GuardKey
+$u3SavedProduct = $ProductKey
+$GuardKey = $u3Guard
+$ProductKey = $u3Product
+$u3Error = ''
+$u3Kind = 'missing'
+$u3Value = -1
+$u3AbsentError = ''
+$u3Absent = 'kept'
+try {
+    [void](Set-DwordValue -Path $u3Guard -Name $GuardValue -Value 2)
+    $u3Journal = New-Object System.Collections.ArrayList
+    [void]$u3Journal.Add(@{ Kind = 'guard'; Path = $u3Guard; Name = $GuardValue; Value = '1' })
+    Undo-Journal -Journal $u3Journal
+    $u3Kind = (Get-Item -LiteralPath $u3Guard).GetValueKind($GuardValue).ToString()
+    $u3Value = [int](Get-RegValue -Path $u3Guard -Name $GuardValue)
+} catch { $u3Error = $_.Exception.Message }
+Expect 'a rolled-back apply restores the guard as a DWORD' ($u3Error + '|' + $u3Kind + '|' + $u3Value) '|DWord|1'
+try {
+    [void](Set-DwordValue -Path $u3Guard -Name $GuardValue -Value 1)
+    $u3AbsentJournal = New-Object System.Collections.ArrayList
+    [void]$u3AbsentJournal.Add(@{ Kind = 'guard'; Path = $u3Guard; Name = $GuardValue; Value = $GuardAbsent })
+    Undo-Journal -Journal $u3AbsentJournal
+    if ($null -eq (Get-RegValue -Path $u3Guard -Name $GuardValue)) { $u3Absent = 'gone' }
+} catch { $u3AbsentError = $_.Exception.Message }
+Expect 'a rolled-back apply deletes a guard that was absent' ($u3AbsentError + '|' + $u3Absent) '|gone'
+$GuardKey = $u3SavedGuard
+$ProductKey = $u3SavedProduct
+Remove-Item -LiteralPath $u3Guard -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $u3Product -Recurse -Force -ErrorAction SilentlyContinue
+
+Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
+if ($script:Failures -gt 0) {
+    Write-Host ('installer check: ' + $script:Failures + ' failure(s)')
+    exit 1
+}
+Write-Host ('installer check: all checks passed (' + $script:Checks + ' checks)')
+exit 0

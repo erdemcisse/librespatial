@@ -1,0 +1,1542 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 the LibreSpatial contributors
+
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    LibreSpatial audio processing object: probe, apply, verify, restore, unregister, repoint.
+
+.DESCRIPTION
+    Every action is a dry run unless -Apply is given. Apply changes exactly one
+    endpoint - the default render device at install time, or the endpoint pinned
+    with -EndpointGuid or TARGET_ENDPOINT - writes into the highest-priority
+    effect slot that already holds an effect (EFX, MFX, SFX, LFX), backs the
+    endpoint up first and rolls every write back if a later step fails.
+
+    Repoint is the upgrade path: it registers the effect class from the new
+    version's DLL in the install directory and points the install record at it,
+    without touching the slot. A fresh install has no record and uses Apply.
+
+    Exit codes: 0 success, 1 failure, 1602 unsigned install declined,
+    1223 elevation refused.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Probe', 'Apply', 'Verify', 'Restore', 'Unregister', 'Repoint')]
+    [string]$Action = 'Probe',
+    [string]$EndpointName = '',
+    [string]$EndpointGuid = '',
+    [string]$Slot = '',
+    [string]$Clsid = '{7F3C1A52-9B21-4A11-8E5E-2C44911D6AE0}',
+    [string]$BackupDir = '',
+    [string]$DllPath = '',
+    [switch]$AllowUnsigned,
+    [switch]$NoRestart,
+    [switch]$Apply
+)
+
+$ErrorActionPreference = 'Stop'
+
+# registry layout of the audio effects
+$FxGuid = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}'
+$ModeGuid = '{d3993a3f-99c2-4402-b5ec-a92a0367664b}'
+$SlotIndex = @{ LFX = 1; GFX = 2; SFX = 5; MFX = 6; EFX = 7 }
+$SlotOrder = @('EFX', 'MFX', 'SFX', 'LFX')
+
+# install record
+$ProductKeyName = 'HKLM\SOFTWARE\LibreSpatial'
+$ProductKey = 'HKLM:\SOFTWARE\LibreSpatial'
+$ProductSubKey = 'SOFTWARE\LibreSpatial'
+$GuardKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'
+$GuardValue = 'DisableProtectedAudioDG'
+$GuardAbsent = '<absent>'
+$ConsentValue = 'ConsentUnsigned'
+$RecordPrefix = 'OriginalAPO'
+$DllNameValue = 'ApoDllName'
+$DllPathValue = 'ApoDllPath'
+$EndpointValue = 'EndpointGuid'
+$DllBaseName = 'LibreSpatialApo'
+$ModeSetValue = '{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'
+$UsersSid = 'S-1-5-32-545'
+$LocalServiceSid = 'S-1-5-19'
+$AdminsSid = 'S-1-5-32-544'
+$SystemSid = 'S-1-5-18'
+$RenderRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+
+# files
+$programDataBase = $env:ProgramData
+if ([string]::IsNullOrWhiteSpace($programDataBase)) { $programDataBase = 'C:\ProgramData' }
+$ProgramDataRoot = Join-Path -Path $programDataBase -ChildPath 'LibreSpatial'
+$BackupRootDefault = Join-Path -Path $ProgramDataRoot -ChildPath 'backup'
+$ConfigDir = Join-Path -Path $ProgramDataRoot -ChildPath 'config'
+$ConfigPath = Join-Path -Path $ConfigDir -ChildPath 'config.json'
+$LogDir = Join-Path -Path $ProgramDataRoot -ChildPath 'logs'
+$ApoDir = Join-Path -Path $ProgramDataRoot -ChildPath 'apo'
+$ConfigText = '{"schemaVersion":1,"bypass":false}'
+
+# exit codes
+$ExitFailure = 1
+$ExitDeclined = 1602
+$ExitElevationRefused = 1223
+
+function Get-Prop {
+    param($InputObject, [string]$Name)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) { return $InputObject[$Name] }
+        return $null
+    }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function New-Precondition {
+    param([bool]$Ok, [string]$Reason)
+    return (New-Object psobject -Property @{ Ok = $Ok; Reason = $Reason })
+}
+
+function New-TargetChoice {
+    param($Endpoint, [string]$Source, [string]$Wanted)
+    return (New-Object psobject -Property @{ Endpoint = $Endpoint; Source = $Source; Wanted = $Wanted })
+}
+
+function New-RepointChoice {
+    param([bool]$Ok, [string]$DeviceKey, [string]$Record, [string]$Source, [string]$Reason)
+    return (New-Object psobject -Property @{ Ok = $Ok; DeviceKey = $DeviceKey; Record = $Record; Source = $Source; Reason = $Reason })
+}
+
+function Get-DeviceKey {
+    param([string]$Id)
+    $text = [string]$Id
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    $text = $text.Trim()
+    if ($text -match '\{([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\}\s*$') {
+        $text = $matches[1]
+    }
+    return $text.ToLowerInvariant()
+}
+
+function ConvertTo-RegSubPath {
+    param([string]$Path)
+    $text = [string]$Path
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    if ($text -match '^Microsoft\.PowerShell\.Core\\Registry::') { $text = $text.Substring($text.IndexOf('::') + 2) }
+    $text = $text.Trim()
+    if ($text -match '^HKEY_LOCAL_MACHINE\\(.*)$') { return $matches[1] }
+    if ($text -match '^HKLM:\\(.*)$') { return $matches[1] }
+    if ($text -match '^HKLM:(.*)$') { return $matches[1].TrimStart('\') }
+    if ($text -match '^HKEY_CURRENT_USER\\(.*)$') { return $matches[1] }
+    if ($text -match '^HKCU:\\(.*)$') { return $matches[1] }
+    if ($text -match '^HKCU:(.*)$') { return $matches[1].TrimStart('\') }
+    return $text.TrimStart('\')
+}
+
+function ConvertTo-PsPath {
+    param([string]$Path)
+    $text = [string]$Path
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    $text = $text.Trim()
+    if ($text -match '^Microsoft\.PowerShell\.Core\\Registry::') { $text = $text.Substring($text.IndexOf('::') + 2) }
+    if ($text -eq 'HKLM:') { return 'HKLM:\' }
+    if ($text -match '^HKLM:\\') { return $text }
+    if ($text -match '^HKLM:') { return ('HKLM:\' + $text.Substring(5)) }
+    if ($text -match '^HKEY_LOCAL_MACHINE') { return ('HKLM:' + $text.Substring(18)) }
+    if ($text -match '^HKEY_CURRENT_USER') { return ('HKCU:' + $text.Substring(18)) }
+    return $text
+}
+
+function Test-Admin {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Open-WriteKey {
+    param([string]$Path)
+    $sub = ConvertTo-RegSubPath -Path $Path
+    if ([string]::IsNullOrWhiteSpace($sub)) { throw ('not a registry key: ' + $Path) }
+    $root = [Microsoft.Win32.Registry]::LocalMachine
+    if (($Path -match '^HKCU:') -or ($Path -match '^HKEY_CURRENT_USER')) { $root = [Microsoft.Win32.Registry]::CurrentUser }
+    $writeKey = $root.OpenSubKey($sub, $true)
+    if ($null -eq $writeKey) { throw ('cannot open for writing: ' + $Path) }
+    return $writeKey
+}
+
+function Set-StringValue {
+    param([string]$Path, [string]$Name, [string]$Value)
+    $key = Open-WriteKey -Path $Path
+    try {
+        $key.SetValue($Name, [string]$Value, [Microsoft.Win32.RegistryValueKind]::String)
+    } finally {
+        $key.Close()
+    }
+}
+
+function Set-DwordValue {
+    param([string]$Path, [string]$Name, [uint32]$Value)
+    $key = Open-WriteKey -Path $Path
+    try {
+        $key.SetValue($Name, [uint32]$Value, [Microsoft.Win32.RegistryValueKind]::DWord)
+    } finally {
+        $key.Close()
+    }
+}
+
+function Set-MultiString {
+    param([string]$Path, [string]$Name, [string[]]$Values)
+    $key = Open-WriteKey -Path $Path
+    try {
+        $key.SetValue($Name, [string[]]$Values, [Microsoft.Win32.RegistryValueKind]::MultiString)
+    } finally {
+        $key.Close()
+    }
+}
+
+function Remove-Value {
+    param([string]$Path, [string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $key = $null
+    try {
+        $key = Open-WriteKey -Path $Path
+        $key.DeleteValue($Name, $false)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $key) { $key.Close() }
+    }
+}
+
+function Remove-ProductKey {
+    param([string]$Path)
+    $sub = ConvertTo-RegSubPath -Path $Path
+    if ([string]::IsNullOrWhiteSpace($sub)) { return 'missing' }
+    $sub = $sub.TrimEnd('\')
+    if ($sub -ine $ProductSubKey) { throw ('refusing to delete a key that is not ours: ' + $Path) }
+    $psPath = (ConvertTo-PsPath -Path $Path).TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $psPath)) { return 'missing' }
+    $recordPath = $psPath + '\' + $RecordPrefix
+    if (Test-Path -LiteralPath $recordPath) {
+        & reg.exe delete ('HKLM\' + $sub + '\' + $RecordPrefix) /f | Out-Null
+        if ($LASTEXITCODE -ne 0) { return 'denied' }
+    }
+    & reg.exe delete ('HKLM\' + $sub) /f | Out-Null
+    if ($LASTEXITCODE -ne 0) { return 'denied' }
+    return 'deleted'
+}
+
+function Get-RegValue {
+    param([string]$Path, [string]$Name)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $item = $null
+    try { $item = Get-ItemProperty -LiteralPath $Path -ErrorAction Stop } catch { return $null }
+    if ($null -eq $item) { return $null }
+    $property = $item.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Get-BackupAclSpec {
+    return 'S-1-5-32-544:FullControl;S-1-5-18:FullControl;inheritance:protected'
+}
+
+function Get-ConfigAclSpec {
+    return 'S-1-5-32-545:Modify;S-1-5-19:ReadAndExecute;S-1-5-32-544:FullControl;S-1-5-18:FullControl;inheritance:protected'
+}
+
+function Get-LogsAclSpec {
+    return 'S-1-5-19:Modify;S-1-5-32-544:FullControl;S-1-5-18:FullControl;inheritance:protected'
+}
+
+function Assert-NoReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $current = [System.IO.Path]::GetFullPath($Path)
+    while (-not [string]::IsNullOrWhiteSpace($current)) {
+        if ([System.IO.Directory]::Exists($current) -or [System.IO.File]::Exists($current)) {
+            $attributes = [System.IO.File]::GetAttributes($current)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw ('refusing to follow a reparse point: ' + $current)
+            }
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ($parent -eq $current) { break }
+        $current = $parent
+    }
+}
+
+function Set-FolderAcl {
+    param([string]$Path, [string]$Spec)
+    if (-not [System.IO.Directory]::Exists($Path)) { [void][System.IO.Directory]::CreateDirectory($Path) }
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($entry in ([string]$Spec -split ';')) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry -eq 'inheritance:protected') { continue }
+        $pair = $entry -split ':'
+        if ($pair.Count -ne 2) { throw ('bad ACL entry: ' + $entry) }
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($pair[0])
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $pair[1], 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        [void]$acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Set-PrivateFolderAcl {
+    param([string]$Path)
+    Set-FolderAcl -Path $Path -Spec (Get-BackupAclSpec)
+}
+function Assert-AdminFolderOwner {
+    param([string]$Path, [string]$OwnerSid = '')
+    $ownerText = $OwnerSid
+    if ([string]::IsNullOrWhiteSpace($ownerText)) { $ownerText = [string](Get-Acl -LiteralPath $Path).Owner }
+    $ownerValue = ''
+    try { $ownerValue = (New-Object System.Security.Principal.SecurityIdentifier($ownerText)).Value } catch { $ownerValue = '' }
+    if ($ownerValue -eq '') {
+        try { $ownerValue = (New-Object System.Security.Principal.NTAccount($ownerText)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $ownerValue = '' }
+    }
+    if (($ownerValue -ne $SystemSid) -and ($ownerValue -ne $AdminsSid)) {
+        throw ('refusing to use ' + $Path + ': it is not owned by SYSTEM or Administrators (owner ' + $ownerText + ')')
+    }
+}
+
+function Initialize-ProductFolders {
+    param([string]$Root, [string]$Backup, [string]$Apo)
+    $folders = @($Root, $Backup, $Apo)
+    foreach ($folder in $folders) {
+        if ([string]::IsNullOrWhiteSpace($folder)) { throw 'a product folder path is empty' }
+        Assert-NoReparsePoint -Path $folder
+        if ([System.IO.Directory]::Exists($folder)) {
+            Assert-AdminFolderOwner -Path $folder
+        } else {
+            [void][System.IO.Directory]::CreateDirectory($folder)
+        }
+    }
+    # Children first: once the root is protected a standard user cannot create below it.
+    for ($index = $folders.Count - 1; $index -ge 0; $index = $index - 1) {
+        Set-FolderAcl -Path $folders[$index] -Spec (Get-BackupAclSpec)
+    }
+}
+
+function New-BackupPath {
+    param([string]$Root, [string]$DeviceKey, [datetime]$When)
+    if ([string]::IsNullOrWhiteSpace($Root)) { $Root = $BackupRootDefault }
+    if ($null -eq $When -or $When -eq [datetime]::MinValue) { $When = (Get-Date).ToUniversalTime() }
+    $stamp = $When.ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+    $deviceDir = Join-Path -Path $Root -ChildPath $DeviceKey
+    $candidate = Join-Path -Path $deviceDir -ChildPath $stamp
+    $suffix = 0
+    while (Test-Path -LiteralPath $candidate) {
+        $suffix = $suffix + 1
+        $candidate = Join-Path -Path $deviceDir -ChildPath ($stamp + '-' + $suffix)
+    }
+    return $candidate
+}
+
+function Save-Backup {
+    param([string]$Root, [string]$DeviceKey, [string]$FxKey, [string]$SlotName, $SlotValues, [bool]$ModePresent = $true)
+    $path = New-BackupPath -Root $Root -DeviceKey $DeviceKey
+    if ([System.IO.Directory]::Exists($path)) { throw ('backup folder already exists: ' + $path) }
+    [void][System.IO.Directory]::CreateDirectory($path)
+    Set-PrivateFolderAcl -Path $path
+    if (-not [string]::IsNullOrWhiteSpace($FxKey)) {
+        $regFile = Join-Path -Path $path -ChildPath 'FxProperties.reg'
+        $sub = ConvertTo-RegSubPath -Path $FxKey
+        & reg.exe export ('HKLM\' + $sub) $regFile /y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('registry export failed: ' + $FxKey) }
+    }
+    $values = [ordered]@{}
+    foreach ($name in $SlotOrder) {
+        $current = Get-Prop -InputObject $SlotValues -Name $name
+        if ($null -ne $current) { $values[$name] = @($current) }
+    }
+    $state = [ordered]@{
+        device = $DeviceKey
+        created = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        fxKey = $FxKey
+        slot = $SlotName
+        modePresent = $ModePresent
+        values = $values
+    }
+    $stateFile = Join-Path -Path $path -ChildPath 'state.json'
+    $json = $state | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($stateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    return $path
+}
+
+function Format-OriginalRecord {
+    param([string]$SlotName, [string]$Displaced, [string]$BackupPath, [string]$DllName, [string]$FxKey)
+    return ((@($SlotName, $Displaced, $BackupPath, $DllName, $FxKey)) -join '|')
+}
+
+function Read-OriginalRecord {
+    param([string]$Text)
+    $record = [ordered]@{ slot = ''; displaced = ''; backup = ''; dll = ''; fxKey = '' }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $record }
+    $parts = $Text -split '\|'
+    if ($parts.Count -ge 1) { $record.slot = $parts[0] }
+    if ($parts.Count -ge 2) { $record.displaced = $parts[1] }
+    if ($parts.Count -ge 3) { $record.backup = $parts[2] }
+    if ($parts.Count -ge 4) { $record.dll = $parts[3] }
+    if ($parts.Count -ge 5) { $record.fxKey = $parts[4] }
+    return $record
+}
+
+function Get-OriginalRecords {
+    $records = [ordered]@{}
+    if (-not (Test-Path -LiteralPath $ProductKey)) { return $records }
+    $item = $null
+    try { $item = Get-ItemProperty -LiteralPath $ProductKey -ErrorAction Stop } catch { return $records }
+    if ($null -eq $item) { return $records }
+    foreach ($property in $item.PSObject.Properties) {
+        $name = [string]$property.Name
+        if ($name.StartsWith($RecordPrefix + '\')) {
+            $records[$name.Substring($RecordPrefix.Length + 1)] = [string]$property.Value
+        }
+    }
+    return $records
+}
+
+function Get-SlotValueName {
+    param([string]$SlotName)
+    return ($FxGuid + ',' + [string]$SlotIndex[$SlotName])
+}
+
+function Get-SlotValues {
+    param([string]$FxKey, [string]$SlotName)
+    if ([string]::IsNullOrWhiteSpace($FxKey)) { return $null }
+    if (-not $SlotIndex.ContainsKey($SlotName)) { return $null }
+    $valueName = Get-SlotValueName -SlotName $SlotName
+    $item = $null
+    try { $item = Get-ItemProperty -LiteralPath $FxKey -ErrorAction Stop } catch { return $null }
+    if ($null -eq $item) { return $null }
+    $property = $item.PSObject.Properties[$valueName]
+    if ($null -eq $property) { return $null }
+    # Wrap the pipeline in @(): one surviving value is a scalar, and a scalar has no Count under
+    # Set-StrictMode -Version Latest, which RunAction sets before it calls this script (review I1).
+    $values = @(@($property.Value) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($values.Count -eq 0) { return $null }
+    return @($values)
+}
+
+function Get-ModeSetValueName {
+    param([string]$SlotName)
+    if (-not $SlotIndex.ContainsKey($SlotName)) { throw ('unknown slot: ' + $SlotName) }
+    return ($ModeGuid + ',' + [string]$SlotIndex[$SlotName])
+}
+
+function Get-ModeSetPresent {
+    param([string]$FxKey, [string]$SlotName)
+    if ([string]::IsNullOrWhiteSpace($FxKey)) { return $false }
+    $item = $null
+    try { $item = Get-ItemProperty -LiteralPath $FxKey -ErrorAction Stop } catch { return $false }
+    if ($null -eq $item) { return $false }
+    return ($null -ne $item.PSObject.Properties[(Get-ModeSetValueName -SlotName $SlotName)])
+}
+
+function Get-LadderSlot {
+    param($SlotValues)
+    foreach ($name in $SlotOrder) {
+        $values = Get-Prop -InputObject $SlotValues -Name $name
+        if ($null -eq $values) { continue }
+        $present = @(@($values) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($present.Count -gt 0) { return $name }
+    }
+    return ''
+}
+
+function Get-OurSlotNames {
+    param($SlotValues, [string]$ClsidArg)
+    $names = New-Object System.Collections.ArrayList
+    $wanted = ([string]$ClsidArg).Trim()
+    if ($wanted.Length -eq 0) { return @() }
+    foreach ($name in $SlotOrder) {
+        $values = Get-Prop -InputObject $SlotValues -Name $name
+        if ($null -eq $values) { continue }
+        foreach ($value in @($values)) {
+            if (([string]$value).Trim() -ieq $wanted) {
+                [void]$names.Add($name)
+                break
+            }
+        }
+    }
+    return @($names.ToArray())
+}
+
+function Test-InstallPrecondition {
+    param($SlotValues, [string]$ClsidArg, [string]$LadderSlot)
+    $holders = @(Get-OurSlotNames -SlotValues $SlotValues -ClsidArg $ClsidArg)
+    if ($holders.Count -gt 0) {
+        return (New-Precondition -Ok $false -Reason ('our CLSID is already registered in ' + ($holders -join ',')))
+    }
+    if ([string]::IsNullOrWhiteSpace($LadderSlot)) {
+        return (New-Precondition -Ok $false -Reason 'no effect slot holds an effect on the target endpoint')
+    }
+    $current = Get-Prop -InputObject $SlotValues -Name $LadderSlot
+    $count = 0
+    if ($null -ne $current) { $count = @(@($current) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count }
+    if ($count -eq 0) {
+        return (New-Precondition -Ok $false -Reason ('slot ' + $LadderSlot + ' holds no effect'))
+    }
+    return (New-Precondition -Ok $true -Reason '')
+}
+
+function Get-FxKey {
+    param([string]$EndpointGuid)
+    if ([string]::IsNullOrWhiteSpace($EndpointGuid)) { return $null }
+    $root = $RenderRoot.TrimEnd('\')
+    $direct = $root + '\' + $EndpointGuid
+    if (Test-Path -LiteralPath $direct) { return ($direct + '\FxProperties') }
+    $children = @(Get-ChildItem -LiteralPath $RenderRoot -ErrorAction SilentlyContinue)
+    foreach ($child in $children) {
+        if ([string]$child.PSChildName -ieq $EndpointGuid) {
+            return ($root + '\' + [string]$child.PSChildName + '\FxProperties')
+        }
+    }
+    return $null
+}
+
+function Get-Endpoints {
+    $typeName = 'LibreSpatialApo.AudioEndpoints'
+    if (-not ($typeName -as [type])) {
+        $source = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace LibreSpatialApo
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    public class MMDeviceEnumeratorComObject
+    {
+    }
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr client);
+        [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr client);
+    }
+
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int Item(int index, out IMMDevice device);
+    }
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore properties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out int state);
+    }
+
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetAt(int index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int Commit();
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PROPERTYKEY
+    {
+        public Guid fmtid;
+        public int pid;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct PROPVARIANT
+    {
+        [FieldOffset(0)] public short vt;
+        [FieldOffset(2)] public short reserved1;
+        [FieldOffset(4)] public short reserved2;
+        [FieldOffset(6)] public short reserved3;
+        [FieldOffset(8)] public IntPtr pointerValue;
+    }
+
+    public static class AudioEndpoints
+    {
+        private const int StoreRead = 0;
+        private const int StateActive = 1;
+        private const int FlowRender = 0;
+        private const int RoleConsole = 0;
+        private const short TypeString = 31;
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PROPVARIANT value);
+
+        private static IMMDeviceEnumerator CreateEnumerator()
+        {
+            return (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+        }
+
+        public static string DefaultRenderId()
+        {
+            IMMDeviceEnumerator enumerator = CreateEnumerator();
+            IMMDevice device = null;
+            int hr = enumerator.GetDefaultAudioEndpoint(FlowRender, RoleConsole, out device);
+            if (hr != 0 || device == null) { return ""; }
+            string id = "";
+            device.GetId(out id);
+            Marshal.ReleaseComObject(device);
+            return id == null ? "" : id;
+        }
+
+        public static string[] RenderIds()
+        {
+            List<string> ids = new List<string>();
+            IMMDeviceEnumerator enumerator = CreateEnumerator();
+            IMMDeviceCollection collection = null;
+            int hr = enumerator.EnumAudioEndpoints(FlowRender, StateActive, out collection);
+            if (hr != 0 || collection == null) { return ids.ToArray(); }
+            int count = 0;
+            collection.GetCount(out count);
+            for (int i = 0; i < count; i++)
+            {
+                IMMDevice device = null;
+                if (collection.Item(i, out device) != 0 || device == null) { continue; }
+                string id = "";
+                device.GetId(out id);
+                if (!String.IsNullOrEmpty(id)) { ids.Add(id); }
+                Marshal.ReleaseComObject(device);
+            }
+            Marshal.ReleaseComObject(collection);
+            return ids.ToArray();
+        }
+
+        public static string Property(string deviceId, Guid fmtid, int pid)
+        {
+            IMMDeviceEnumerator enumerator = CreateEnumerator();
+            IMMDevice device = null;
+            if (enumerator.GetDevice(deviceId, out device) != 0 || device == null) { return ""; }
+            IPropertyStore store = null;
+            string result = "";
+            if (device.OpenPropertyStore(StoreRead, out store) == 0 && store != null)
+            {
+                PROPERTYKEY key = new PROPERTYKEY();
+                key.fmtid = fmtid;
+                key.pid = pid;
+                PROPVARIANT value = new PROPVARIANT();
+                if (store.GetValue(ref key, out value) == 0 && value.vt == TypeString && value.pointerValue != IntPtr.Zero)
+                {
+                    result = Marshal.PtrToStringUni(value.pointerValue);
+                    PropVariantClear(ref value);
+                }
+                Marshal.ReleaseComObject(store);
+            }
+            Marshal.ReleaseComObject(device);
+            return result == null ? "" : result;
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $source -Language CSharp | Out-Null
+    }
+
+    $list = New-Object System.Collections.ArrayList
+    $defaultId = ''
+    try { $defaultId = [LibreSpatialApo.AudioEndpoints]::DefaultRenderId() } catch { $defaultId = '' }
+    $ids = @()
+    try { $ids = @([LibreSpatialApo.AudioEndpoints]::RenderIds()) } catch { $ids = @() }
+    $endpointGuidKey = [guid]::Parse('1da5d803-d492-4edd-8c23-e0c0ffee7f0e')
+    $nameKey = [guid]::Parse('a45c254e-df1c-4efd-8020-67d146a850e0')
+    foreach ($id in $ids) {
+        $guid = ''
+        try { $guid = [string][LibreSpatialApo.AudioEndpoints]::Property($id, $endpointGuidKey, 4) } catch { $guid = '' }
+        if ([string]::IsNullOrWhiteSpace($guid)) { $guid = Get-DeviceKey -Id $id }
+        $name = ''
+        try { $name = [string][LibreSpatialApo.AudioEndpoints]::Property($id, $nameKey, 14) } catch { $name = '' }
+        $fxKey = $null
+        try { $fxKey = Get-FxKey -EndpointGuid $guid } catch { $fxKey = $null }
+        $entry = New-Object psobject -Property @{
+            Id = [string]$id
+            Guid = ([string]$guid).Trim()
+            Name = $name
+            Default = ([string]$id -eq $defaultId)
+            FxKey = $fxKey
+        }
+        [void]$list.Add($entry)
+    }
+    return @($list.ToArray())
+}
+
+function Resolve-TargetEndpoint {
+    param([string]$EndpointGuidArg = '', [string]$EnvironmentValue = '', $Endpoints)
+    $pinned = ''
+    $source = 'default'
+    if (-not [string]::IsNullOrWhiteSpace($EndpointGuidArg)) {
+        $pinned = $EndpointGuidArg.Trim()
+        $source = 'command line'
+    } elseif (-not [string]::IsNullOrWhiteSpace($EnvironmentValue)) {
+        $pinned = $EnvironmentValue.Trim()
+        $source = 'TARGET_ENDPOINT'
+    }
+    if ([string]::IsNullOrWhiteSpace($pinned)) {
+        foreach ($endpoint in @($Endpoints)) {
+            if ($endpoint.Default) { return (New-TargetChoice -Endpoint $endpoint -Source 'default' -Wanted '') }
+        }
+        return (New-TargetChoice -Endpoint $null -Source 'default' -Wanted '')
+    }
+    $wanted = Get-DeviceKey -Id $pinned
+    foreach ($endpoint in @($Endpoints)) {
+        if ((Get-DeviceKey -Id $endpoint.Guid) -eq $wanted) { return (New-TargetChoice -Endpoint $endpoint -Source $source -Wanted $pinned) }
+        if ((Get-DeviceKey -Id $endpoint.Id) -eq $wanted) { return (New-TargetChoice -Endpoint $endpoint -Source $source -Wanted $pinned) }
+    }
+    return (New-TargetChoice -Endpoint $null -Source $source -Wanted $pinned)
+}
+
+function Resolve-RepointRecord {
+    param([string]$EndpointGuidArg = '', [string]$EnvironmentValue = '', $Records)
+    $keys = @()
+    if ($null -ne $Records) { $keys = @($Records.Keys) }
+    $pinned = ''
+    $source = 'install record'
+    if (-not [string]::IsNullOrWhiteSpace($EndpointGuidArg)) {
+        $pinned = $EndpointGuidArg.Trim()
+        $source = 'command line'
+    } elseif (-not [string]::IsNullOrWhiteSpace($EnvironmentValue)) {
+        $pinned = $EnvironmentValue.Trim()
+        $source = 'TARGET_ENDPOINT'
+    }
+    if ($keys.Count -eq 0) {
+        return (New-RepointChoice -Ok $false -DeviceKey '' -Record '' -Source $source -Reason ('no install record under ' + $ProductKeyName + '; a fresh install uses Apply'))
+    }
+    if ([string]::IsNullOrWhiteSpace($pinned)) {
+        if ($keys.Count -gt 1) {
+            return (New-RepointChoice -Ok $false -DeviceKey '' -Record '' -Source $source -Reason ('more than one recorded device (' + ($keys -join ', ') + '); pin one with -EndpointGuid'))
+        }
+        $only = [string]$keys[0]
+        return (New-RepointChoice -Ok $true -DeviceKey $only -Record ([string]$Records[$only]) -Source $source -Reason '')
+    }
+    $wanted = Get-DeviceKey -Id $pinned
+    foreach ($key in $keys) {
+        if ((Get-DeviceKey -Id ([string]$key)) -eq $wanted) {
+            return (New-RepointChoice -Ok $true -DeviceKey ([string]$key) -Record ([string]$Records[$key]) -Source $source -Reason '')
+        }
+    }
+    return (New-RepointChoice -Ok $false -DeviceKey '' -Record '' -Source $source -Reason ('no install record for endpoint ' + $pinned + ' (from ' + $source + ')'))
+}
+
+function Get-VersionedDllName {
+    param([string]$FileName, [string]$Version)
+    $base = ''
+    if (-not [string]::IsNullOrWhiteSpace($FileName)) { $base = [System.IO.Path]::GetFileNameWithoutExtension($FileName) }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = $DllBaseName }
+    $clean = [regex]::Replace([string]$Version, '[^0-9.]', '')
+    if ([string]::IsNullOrWhiteSpace($clean)) { $clean = '0.0.0.0' }
+    return ($base + '-' + $clean + '.dll')
+}
+
+function Test-AttributedDll {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $name = ''
+    try { $name = [System.IO.Path]::GetFileName(([string]$Path).Trim('"')) } catch { $name = '' }
+    if ($name -match '^LibreSpatialApo(-\d+(\.\d+){1,3})?\.dll$') { return $true }
+    return $false
+}
+
+function Get-ClsidAttribution {
+    param([string]$ServerPath)
+    if ([string]::IsNullOrWhiteSpace($ServerPath)) { return 'absent' }
+    if (Test-AttributedDll -Path $ServerPath) { return 'ours' }
+    return 'foreign'
+}
+
+function Remove-AttributedClsid {
+    param([string]$ClsidArg)
+    $clsidKey = 'HKLM:\SOFTWARE\Classes\CLSID\' + $ClsidArg
+    $inprocKey = $clsidKey + '\InprocServer32'
+    if (-not (Test-Path -LiteralPath $inprocKey)) { return 'missing' }
+    $serverPath = [string](Get-RegValue -Path $inprocKey -Name '')
+    $attribution = Get-ClsidAttribution -ServerPath $serverPath
+    if ($attribution -ne 'ours') { return 'kept (' + $attribution + ')' }
+    & reg.exe delete ('HKLM\SOFTWARE\Classes\CLSID\' + $ClsidArg) /f | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('could not delete ' + $clsidKey) }
+    return 'deleted'
+}
+
+function Register-ApoDll {
+    param([string]$Source, [string]$InstallDir)
+    if ([string]::IsNullOrWhiteSpace($Source)) { throw 'no DLL path given (-DllPath)' }
+    if (-not (Test-Path -LiteralPath $Source)) { throw ('DLL not found: ' + $Source) }
+    $version = ''
+    try { $version = [string]([System.Diagnostics.FileVersionInfo]::GetVersionInfo($Source)).FileVersion } catch { $version = '' }
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        try { $version = [string]([System.Reflection.AssemblyName]::GetAssemblyName($Source)).Version } catch { $version = '' }
+    }
+    $name = Get-VersionedDllName -FileName ([System.IO.Path]::GetFileName($Source)) -Version $version
+    [void][System.IO.Directory]::CreateDirectory($InstallDir)
+    $target = Join-Path -Path $InstallDir -ChildPath $name
+    Copy-Item -LiteralPath $Source -Destination $target -Force
+    [void](Register-InstalledDll -Path $target)
+    return $name
+}
+
+function Register-InstalledDll {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'no DLL path given (-DllPath)' }
+    if (-not [System.IO.File]::Exists($Path)) { throw ('DLL not found: ' + $Path) }
+    $regsvr = Join-Path -Path $env:SystemRoot -ChildPath 'System32\regsvr32.exe'
+    $process = Start-Process -FilePath $regsvr -ArgumentList @('/s', ('"' + $Path + '"')) -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw ('regsvr32 failed with ' + $process.ExitCode + ' for ' + $Path) }
+    return $Path
+}
+
+function Unregister-ApoDll {
+    param([string]$InstallDir, [string]$DllName)
+    if ([string]::IsNullOrWhiteSpace($DllName)) { return 'missing' }
+    $target = Join-Path -Path $InstallDir -ChildPath $DllName
+    if (-not (Test-Path -LiteralPath $target)) { return 'missing' }
+    $regsvr = Join-Path -Path $env:SystemRoot -ChildPath 'System32\regsvr32.exe'
+    $process = Start-Process -FilePath $regsvr -ArgumentList @('/u', '/s', ('"' + $target + '"')) -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw ('regsvr32 /u failed with ' + $process.ExitCode + ' for ' + $target) }
+    return 'unregistered'
+}
+
+function Write-ConfigFile {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path) { return 'kept' }
+    $parent = Split-Path -Path $Path -Parent
+    if (-not [string]::IsNullOrWhiteSpace($parent)) {
+        Assert-NoReparsePoint -Path $parent
+        [void][System.IO.Directory]::CreateDirectory($parent)
+    }
+    $text = $ConfigText
+    $temporary = $Path + '.tmp-' + [guid]::NewGuid().ToString('N')
+    [System.IO.File]::WriteAllText($temporary, $text, (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Path) {
+        Remove-Item -LiteralPath $temporary -Force
+        return 'kept'
+    }
+    Move-Item -LiteralPath $temporary -Destination $Path
+    return 'created'
+}
+
+function Get-ConsentValue {
+    param([string]$EnvironmentValue)
+    if ([string]$EnvironmentValue -eq '1') { return '1' }
+    return ''
+}
+
+function Get-ApplyGate {
+    param([switch]$Unsigned, [string]$Consent = '', [bool]$IsAdmin = $false)
+    if (-not $IsAdmin) { return $ExitElevationRefused }
+    if ($Unsigned -and ($Consent -ne '1')) { return $ExitDeclined }
+    return 0
+}
+
+function Get-GuardValue {
+    $value = Get-RegValue -Path $GuardKey -Name $GuardValue
+    if ($null -eq $value) { return $GuardAbsent }
+    return [string]$value
+}
+
+function Save-GuardRecord {
+    param([string]$CurrentValue)
+    $existing = Get-RegValue -Path $ProductKey -Name $GuardValue
+    if ($null -ne $existing) { return [string]$existing }
+    Set-StringValue -Path $ProductKey -Name $GuardValue -Value ([string]$CurrentValue)
+    return [string]$CurrentValue
+}
+
+function Restore-Guard {
+    param([string]$Recorded)
+    if ([string]::IsNullOrWhiteSpace($Recorded) -or ($Recorded -eq $GuardAbsent)) {
+        [void](Remove-Value -Path $GuardKey -Name $GuardValue)
+        return 'removed'
+    }
+    # The audio key holds a DWORD; writing the record back as a string leaves the signature
+    # check off with a value the service does not read (review I8).
+    $numeric = 0
+    if (-not [int]::TryParse($Recorded, [ref]$numeric)) {
+        throw ('the recorded audio guard is not a number: ' + $Recorded)
+    }
+    Set-DwordValue -Path $GuardKey -Name $GuardValue -Value ([uint32]$numeric)
+    return 'restored'
+}
+
+function Write-EndpointValue {
+    param([string]$Path, [string]$Name, [string]$Value, $Journal = $null)
+    # The package reads this back through a registry search, so an upgrade knows which device
+    # to repoint without the caller passing TARGET_ENDPOINT again (review U2).
+    Set-StringValue -Path $Path -Name $Name -Value $Value
+    if ($null -ne $Journal) { [void]$Journal.Add(@{ Kind = 'value'; Path = $Path; Name = $Name; Value = '' }) }
+}
+
+function Restore-GuardFromRecord {
+    $recorded = Get-RegValue -Path $ProductKey -Name $GuardValue
+    if ($null -eq $recorded) { return 'none' }
+    return (Restore-Guard -Recorded ([string]$recorded))
+}
+
+function Invoke-Sc {
+    param([string[]]$Arguments)
+    $sc = Join-Path -Path $env:SystemRoot -ChildPath 'System32\sc.exe'
+    $process = Start-Process -FilePath $sc -ArgumentList $Arguments -PassThru -Wait -WindowStyle Hidden
+    return [int]$process.ExitCode
+}
+
+function Get-AudioServiceState {
+    $sc = Join-Path -Path $env:SystemRoot -ChildPath 'System32\sc.exe'
+    $output = & $sc query audiosrv 2>$null
+    foreach ($line in @($output)) {
+        if ([string]$line -match 'STATE\s*:\s*\d+\s+([A-Z_]+)') { return $Matches[1] }
+    }
+    return 'UNKNOWN'
+}
+
+function Wait-AudioServiceStopped {
+    param([int]$TimeoutSeconds = 30)
+    # `sc stop` returns before the service has stopped; starting it in that window fails with
+    # 1056 (review I9). Poll until the service reports STOPPED, and treat a timeout as an error.
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-AudioServiceState) -eq 'STOPPED') { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw ('audiosrv did not stop within ' + $TimeoutSeconds + ' seconds')
+}
+
+function Restart-AudioService {
+    param([switch]$NoRestart)
+    if ($NoRestart) {
+        Write-Host 'audiosrv: restart skipped (-NoRestart)'
+        return
+    }
+    [void](Invoke-Sc -Arguments @('stop', 'audiosrv'))
+    Wait-AudioServiceStopped
+    $startCode = Invoke-Sc -Arguments @('start', 'audiosrv')
+    if ($startCode -ne 0) {
+        throw ('audiosrv failed to start (sc start exit ' + $startCode + ')')
+    }
+    Write-Host 'audiosrv: restarted'
+}
+
+function Invoke-WithRestart {
+    param([scriptblock]$Body, [switch]$NoRestart)
+    $failure = $null
+    try {
+        & $Body
+    } catch {
+        $failure = $_
+    } finally {
+        Restart-AudioService -NoRestart:$NoRestart
+    }
+    if ($null -ne $failure) { throw $failure }
+}
+
+function Undo-Journal {
+    param($Journal)
+    if ($null -eq $Journal) { return }
+    for ($index = $Journal.Count - 1; $index -ge 0; $index--) {
+        $step = $Journal[$index]
+        try {
+            switch ($step.Kind) {
+                'slot' {
+                    Set-MultiString -Path $step.Path -Name $step.Name -Values $step.Values
+                }
+                'value' {
+                    if ([string]::IsNullOrEmpty($step.Value)) {
+                        [void](Remove-Value -Path $step.Path -Name $step.Name)
+                    } else {
+                        Set-StringValue -Path $step.Path -Name $step.Name -Value $step.Value
+                    }
+                }
+                'guard' {
+                    # Same rule as Restore-Guard: the audio key is a DWORD, and a value that
+                    # was absent before the install must be absent again (review F-WP10-3).
+                    [void](Restore-Guard -Recorded ([string]$step.Value))
+                }
+                'dll' {
+                    [void](Unregister-ApoDll -InstallDir $step.InstallDir -DllName $step.DllName)
+                }
+                'mode' {
+                    [void](Remove-Value -Path $step.Path -Name $step.Name)
+                }
+            }
+        } catch {
+            Write-Host ('rollback step failed: ' + $_.Exception.Message)
+        }
+    }
+    $keyState = Remove-ProductKey -Path $ProductKey
+    Write-Host ('rollback: install record key ' + $keyState)
+}
+
+function ConvertFrom-RegData {
+    param([string]$Data)
+    if ([string]::IsNullOrWhiteSpace($Data)) { return '' }
+    $text = ([string]$Data).Trim()
+    if ($text -match '^hex\(7\):(.*)$') {
+        $hex = ($matches[1]) -replace '\\', ''
+        $parts = $hex -split ','
+        $bytes = New-Object System.Collections.Generic.List[byte]
+        foreach ($part in $parts) {
+            $value = $part.Trim()
+            if ($value.Length -eq 0) { continue }
+            [void]$bytes.Add([System.Convert]::ToByte($value, 16))
+        }
+        $raw = [System.Text.Encoding]::Unicode.GetString($bytes.ToArray())
+        $items = $raw.Split([char]0)
+        $result = New-Object System.Collections.ArrayList
+        foreach ($item in $items) {
+            if ($item.Length -gt 0) { [void]$result.Add($item) }
+        }
+        return @($result.ToArray())
+    }
+    if ($text -match '^"(.*)"$') { return ($matches[1] -replace '\\\\', '\') }
+    return $text
+}
+
+function Read-RegExport {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { throw ('registry export not found: ' + $Path) }
+    $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::Unicode)
+    $lines = $text -split '\r?\n'
+    $joined = New-Object System.Collections.ArrayList
+    $pending = ''
+    foreach ($line in $lines) {
+        $current = [string]$line
+        if ($pending.Length -gt 0) {
+            $current = $pending + $current
+            $pending = ''
+        }
+        if ($current.EndsWith('\')) {
+            $pending = $current.Substring(0, $current.Length - 1)
+            continue
+        }
+        [void]$joined.Add($current)
+    }
+    if ($pending.Length -gt 0) { [void]$joined.Add($pending) }
+
+    $values = @{}
+    $inSection = $false
+    foreach ($line in $joined) {
+        $trimmed = ([string]$line).Trim()
+        if ($trimmed.Length -eq 0) { continue }
+        if ($trimmed.StartsWith(';')) { continue }
+        if ($trimmed.StartsWith('[')) {
+            $inSection = ($trimmed -match '\\FxProperties\]$')
+            continue
+        }
+        if (-not $inSection) { continue }
+        $name = $null
+        $data = $null
+        if ($trimmed -match '^"([^"]*)"=(.*)$') {
+            $name = $matches[1]
+            $data = $matches[2]
+        } elseif ($trimmed -match '^@=(.*)$') {
+            $name = ''
+            $data = $matches[1]
+        } else {
+            continue
+        }
+        $values[$name] = ConvertFrom-RegData -Data $data
+    }
+    return $values
+}
+
+function Read-RegBackup {
+    param([string]$Path)
+    $raw = Read-RegExport -Path $Path
+    $result = @{}
+    foreach ($name in $SlotIndex.Keys) {
+        $valueName = Get-SlotValueName -SlotName $name
+        if ($raw.ContainsKey($valueName)) { $result[$name] = @($raw[$valueName]) }
+    }
+    return $result
+}
+
+function Invoke-Probe {
+    param([string]$ClsidArg = '')
+    Write-Host 'LibreSpatial installer: probe'
+    Write-Host ('program data: ' + $ProgramDataRoot)
+    $endpoints = @()
+    $problems = ''
+    try { $endpoints = @(Get-Endpoints) } catch { $problems = $_.Exception.Message }
+    if ($endpoints.Count -eq 0) {
+        Write-Host 'endpoints: none readable on this host'
+        if ($problems.Length -gt 0) { Write-Host ('endpoint enumeration: ' + $problems) }
+    } else {
+        Write-Host ('endpoints: ' + $endpoints.Count + ' render')
+        foreach ($endpoint in $endpoints) {
+            $parts = New-Object System.Collections.ArrayList
+            if ([string]::IsNullOrWhiteSpace($endpoint.FxKey)) {
+                [void]$parts.Add('no FxProperties key')
+            } else {
+                foreach ($name in $SlotOrder) {
+                    $values = Get-SlotValues -FxKey $endpoint.FxKey -SlotName $name
+                    if ($null -eq $values) {
+                        [void]$parts.Add($name + '=empty')
+                    } else {
+                        [void]$parts.Add($name + '=' + (@($values) -join ','))
+                    }
+                }
+            }
+            $flag = ''
+            if ($endpoint.Default) { $flag = ' [default]' }
+            $label = $endpoint.Guid
+            if ([string]::IsNullOrWhiteSpace($label)) { $label = $endpoint.Id }
+            Write-Host ('  ' + $label + $flag + ' ' + $endpoint.Name + ' :: ' + ($parts -join ' '))
+        }
+    }
+    $ladder = ''
+    $choice = Resolve-TargetEndpoint -EndpointGuidArg '' -EnvironmentValue $env:TARGET_ENDPOINT -Endpoints $endpoints
+    if ($null -ne $choice.Endpoint) {
+        $slots = [ordered]@{}
+        foreach ($name in $SlotOrder) { $slots[$name] = Get-SlotValues -FxKey $choice.Endpoint.FxKey -SlotName $name }
+        $ladder = Get-LadderSlot -SlotValues $slots
+        if ([string]::IsNullOrWhiteSpace($ladder)) { $ladder = 'none' }
+        Write-Host ('target: ' + $choice.Source + ' ' + $choice.Endpoint.Guid + ' ladder slot ' + $ladder)
+    } else {
+        Write-Host 'target: none (no default render endpoint)'
+    }
+    $guard = Get-GuardValue
+    if ($guard -eq $GuardAbsent) {
+        Write-Host 'signature check: ACTIVE (an unsigned APO will not load on this machine)'
+    } else {
+        Write-Host ('signature check: DISABLED (DisableProtectedAudioDG=' + $guard + ')')
+    }
+    if (Test-Path -LiteralPath $ConfigPath) {
+        Write-Host ('config: present ' + $ConfigPath)
+    } else {
+        Write-Host ('config: missing (Apply would create it once): ' + $ConfigPath)
+    }
+    if (Test-Path -LiteralPath $ProductKey) {
+        $records = Get-OriginalRecords
+        Write-Host ('install record: present, ' + $records.Count + ' device(s)')
+    } else {
+        Write-Host 'install record: absent'
+    }
+    if (Test-Admin) { Write-Host 'administrator: True' } else { Write-Host 'administrator: False' }
+    Write-Host 'mode: dry run (no writes)'
+}
+
+function Invoke-Verify {
+    param([string]$ClsidArg = '')
+    $problems = New-Object System.Collections.ArrayList
+    $records = Get-OriginalRecords
+    if ($records.Count -eq 0) { [void]$problems.Add('no install record under ' + $ProductKeyName) }
+    foreach ($key in @($records.Keys)) {
+        $parsed = Read-OriginalRecord -Text $records[$key]
+        if ([string]::IsNullOrWhiteSpace($parsed.fxKey)) {
+            [void]$problems.Add('record for ' + $key + ' has no FxProperties path')
+            continue
+        }
+        $values = @(Get-SlotValues -FxKey $parsed.fxKey -SlotName $parsed.slot)
+        $found = $false
+        foreach ($value in $values) {
+            if (([string]$value).Trim() -ieq $ClsidArg) { $found = $true }
+        }
+        if (-not $found) { [void]$problems.Add('slot ' + $parsed.slot + ' of ' + $key + ' does not hold our CLSID') }
+        # A Repoint registers the DLL where the record now points, which is not the install
+        # directory; verify must look there first or every repoint fails its own check (review I5).
+        $dllPath = Join-Path -Path $ApoDir -ChildPath $parsed.dll
+        $recordedPath = [string](Get-RegValue -Path $ProductKey -Name $DllPathValue)
+        if ((-not [string]::IsNullOrWhiteSpace($recordedPath)) -and ([System.IO.Path]::GetFileName($recordedPath) -ieq $parsed.dll)) {
+            $dllPath = $recordedPath
+        }
+        if (-not (Test-Path -LiteralPath $dllPath)) { [void]$problems.Add('registered DLL is missing: ' + $dllPath) }
+    }
+    if ($problems.Count -gt 0) { throw ('verify failed: ' + (@($problems) -join '; ')) }
+    Write-Host 'verify: ok'
+}
+
+function Invoke-Apply {
+    param(
+        [string]$EndpointGuidArg = '',
+        [string]$SlotArg = '',
+        [string]$ClsidArg = '',
+        [string]$DllPathArg = '',
+        [string]$BackupRootArg = '',
+        [switch]$AllowUnsignedArg,
+        [switch]$NoRestartArg,
+        [switch]$ApplyArg,
+        [string]$ConsentArg = '',
+        [bool]$IsAdminArg = $false
+    )
+    $gate = Get-ApplyGate -Unsigned:$AllowUnsignedArg -Consent $ConsentArg -IsAdmin $IsAdminArg
+    if ($gate -eq $ExitDeclined) {
+        Write-Host 'installer: unsigned install declined; nothing was changed (exit 1602)'
+        return $gate
+    }
+    if ($gate -eq $ExitElevationRefused) {
+        Write-Host 'installer: elevation refused; nothing was changed (exit 1223)'
+        return $gate
+    }
+
+    $endpoints = @()
+    try { $endpoints = @(Get-Endpoints) } catch { $endpoints = @() }
+    $choice = Resolve-TargetEndpoint -EndpointGuidArg $EndpointGuidArg -EnvironmentValue $env:TARGET_ENDPOINT -Endpoints $endpoints
+    if ($null -eq $choice.Endpoint) {
+        Write-Host ('installer: target endpoint not found: ' + $choice.Wanted + ' (from ' + $choice.Source + '); nothing was changed')
+        return $ExitFailure
+    }
+    $target = $choice.Endpoint
+    $deviceKey = Get-DeviceKey -Id $target.Guid
+    if ([string]::IsNullOrWhiteSpace($deviceKey)) {
+        Write-Host 'installer: the target endpoint has no endpoint GUID; nothing was changed'
+        return $ExitFailure
+    }
+    $fxKey = [string]$target.FxKey
+    if ([string]::IsNullOrWhiteSpace($fxKey)) {
+        Write-Host ('installer: the target endpoint has no FxProperties key: ' + $deviceKey + '; nothing was changed')
+        return $ExitFailure
+    }
+
+    $slots = [ordered]@{}
+    foreach ($name in $SlotOrder) { $slots[$name] = Get-SlotValues -FxKey $fxKey -SlotName $name }
+
+    $chosen = ''
+    if (-not [string]::IsNullOrWhiteSpace($SlotArg)) {
+        $chosen = $SlotArg.Trim().ToUpperInvariant()
+        if (-not $SlotIndex.ContainsKey($chosen)) {
+            Write-Host ('installer: unknown slot ' + $SlotArg + '; nothing was changed')
+            return $ExitFailure
+        }
+    } else {
+        $chosen = Get-LadderSlot -SlotValues $slots
+    }
+
+    $pre = Test-InstallPrecondition -SlotValues $slots -ClsidArg $ClsidArg -LadderSlot $chosen
+    if (-not $pre.Ok) {
+        Write-Host ('installer: refused before any change: ' + $pre.Reason)
+        return $ExitFailure
+    }
+
+    $current = Get-Prop -InputObject $slots -Name $chosen
+    $displaced = ''
+    if ($null -ne $current) { $displaced = [string](@($current)[0]) }
+    if ($null -eq $current) {
+        Write-Host ('installer: refused before any change: slot ' + $chosen + ' holds no effect')
+        return $ExitFailure
+    }
+    $modeName = Get-ModeSetValueName -SlotName $chosen
+    $modePresent = Get-ModeSetPresent -FxKey $fxKey -SlotName $chosen
+
+    $backupRoot = $BackupRootArg
+    if ([string]::IsNullOrWhiteSpace($backupRoot)) { $backupRoot = $BackupRootDefault }
+
+    if (-not $ApplyArg) {
+        Write-Host ('mode: dry run (no writes) - would use slot ' + $chosen + ' of ' + $deviceKey + ', displacing ' + $displaced + ', backup under ' + $backupRoot)
+        return 0
+    }
+
+    $journal = New-Object System.Collections.ArrayList
+    $backupPath = ''
+    $dllName = ''
+    try {
+        # The product folders are created and narrowed before the first write: the backup, the
+        # installed DLL and the records must not sit under an ACL a standard user inherits
+        # (review I3).
+        Initialize-ProductFolders -Root $ProgramDataRoot -Backup $backupRoot -Apo $ApoDir
+        $backupPath = Save-Backup -Root $backupRoot -DeviceKey $deviceKey -FxKey $fxKey -SlotName $chosen -SlotValues $slots -ModePresent $modePresent
+
+        $valueName = Get-SlotValueName -SlotName $chosen
+        $originalValues = @()
+        if ($null -ne $current) { $originalValues = @($current) }
+        [void]$journal.Add(@{ Kind = 'slot'; Path = $fxKey; Name = $valueName; Values = $originalValues })
+
+        $dllName = Register-ApoDll -Source $DllPathArg -InstallDir $ApoDir
+        [void]$journal.Add(@{ Kind = 'dll'; InstallDir = $ApoDir; DllName = $dllName })
+
+        $newValues = @($ClsidArg)
+        if (-not [string]::IsNullOrWhiteSpace($displaced)) { $newValues = $newValues + $displaced }
+        Set-MultiString -Path $fxKey -Name $valueName -Values $newValues
+        if (-not $modePresent) {
+            Set-MultiString -Path $fxKey -Name $modeName -Values @($ModeSetValue)
+            [void]$journal.Add(@{ Kind = 'mode'; Path = $fxKey; Name = $modeName })
+        }
+
+        Set-StringValue -Path $ProductKey -Name ($RecordPrefix + '\' + $deviceKey) -Value (Format-OriginalRecord -SlotName $chosen -Displaced $displaced -BackupPath $backupPath -DllName $dllName -FxKey $fxKey)
+        [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = ($RecordPrefix + '\' + $deviceKey); Value = '' })
+        Set-StringValue -Path $ProductKey -Name $DllNameValue -Value $dllName
+        [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = $DllNameValue; Value = '' })
+        Set-StringValue -Path $ProductKey -Name $DllPathValue -Value (Join-Path -Path $ApoDir -ChildPath $dllName)
+        [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = $DllPathValue; Value = '' })
+        Write-EndpointValue -Path $ProductKey -Name $EndpointValue -Value ([string]$target.Guid) -Journal $journal
+
+        if ($AllowUnsignedArg) {
+            $previous = Save-GuardRecord -CurrentValue (Get-GuardValue)
+            [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = $GuardValue; Value = '' })
+            # The audio key holds a DWORD, so rollback has to put a DWORD back (or delete the
+            # value) rather than write the record as a string (review F-WP10-3).
+            [void]$journal.Add(@{ Kind = 'guard'; Path = $GuardKey; Name = $GuardValue; Value = $previous })
+            [void](Restore-Guard -Recorded $previous)
+            Set-DwordValue -Path $GuardKey -Name $GuardValue -Value 1
+            Set-StringValue -Path $ProductKey -Name $ConsentValue -Value ((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
+            [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = $ConsentValue; Value = '' })
+        }
+
+        Assert-NoReparsePoint -Path $ConfigDir
+        [void][System.IO.Directory]::CreateDirectory($ConfigDir)
+        Set-FolderAcl -Path $ConfigDir -Spec (Get-ConfigAclSpec)
+        [void][System.IO.Directory]::CreateDirectory($LogDir)
+        Set-FolderAcl -Path $LogDir -Spec (Get-LogsAclSpec)
+        $configState = Write-ConfigFile -Path $ConfigPath
+        Write-Host ('install: ok - ' + $deviceKey + ' slot ' + $chosen + ' -> ' + $dllName + ' (backup ' + $backupPath + ', config ' + $configState + ')')
+        return 0
+    } catch {
+        Undo-Journal -Journal $journal
+        Write-Host ('installer: install failed: ' + $_.Exception.Message + ' (all changes rolled back)')
+        return $ExitFailure
+    } finally {
+        if ($journal.Count -gt 0) { Restart-AudioService -NoRestart:$NoRestartArg }
+    }
+}
+
+function Invoke-Repoint {
+    param(
+        [string]$EndpointGuidArg = '',
+        [string]$DllPathArg = '',
+        [string]$ClsidArg = '',
+        [switch]$AllowUnsignedArg,
+        [switch]$NoRestartArg,
+        [switch]$ApplyArg,
+        [string]$ConsentArg = '',
+        [bool]$IsAdminArg = $false
+    )
+    $gate = Get-ApplyGate -Unsigned:$AllowUnsignedArg -Consent $ConsentArg -IsAdmin $IsAdminArg
+    if ($gate -eq $ExitDeclined) {
+        Write-Host 'installer: unsigned install declined; nothing was changed (exit 1602)'
+        return $gate
+    }
+    if ($gate -eq $ExitElevationRefused) {
+        Write-Host 'installer: elevation refused; nothing was changed (exit 1223)'
+        return $gate
+    }
+
+    $records = Get-OriginalRecords
+    $choice = Resolve-RepointRecord -EndpointGuidArg $EndpointGuidArg -EnvironmentValue $env:TARGET_ENDPOINT -Records $records
+    if (-not $choice.Ok) {
+        Write-Host ('installer: refused before any change: ' + $choice.Reason)
+        return $ExitFailure
+    }
+    $parsed = Read-OriginalRecord -Text $choice.Record
+    if ([string]::IsNullOrWhiteSpace($parsed.fxKey)) {
+        Write-Host ('installer: refused before any change: the record for ' + $choice.DeviceKey + ' has no FxProperties path')
+        return $ExitFailure
+    }
+    $holders = 0
+    foreach ($value in @(Get-SlotValues -FxKey $parsed.fxKey -SlotName $parsed.slot)) {
+        if (([string]$value).Trim() -ieq $ClsidArg) { $holders = $holders + 1 }
+    }
+    if ($holders -eq 0) {
+        Write-Host ('installer: refused before any change: slot ' + $parsed.slot + ' of ' + $choice.DeviceKey + ' does not hold our CLSID; run Repair')
+        return $ExitFailure
+    }
+    $dllName = ''
+    if (-not [string]::IsNullOrWhiteSpace($DllPathArg)) {
+        try { $dllName = [System.IO.Path]::GetFileName(([string]$DllPathArg).Trim('"')) } catch { $dllName = '' }
+    }
+    if ([string]::IsNullOrWhiteSpace($dllName)) {
+        Write-Host 'installer: refused before any change: no DLL path given (-DllPath)'
+        return $ExitFailure
+    }
+    $target = [string]$DllPathArg
+    if (-not [System.IO.File]::Exists($target)) {
+        Write-Host ('installer: refused before any change: the new DLL is not in the install directory: ' + $target)
+        return $ExitFailure
+    }
+
+    if (-not $ApplyArg) {
+        Write-Host ('mode: dry run (no writes) - would register ' + $dllName + ' and point ' + $choice.DeviceKey + ' slot ' + $parsed.slot + ' at it')
+        return 0
+    }
+
+    $priorDllName = Get-RegValue -Path $ProductKey -Name $DllNameValue
+    $priorDllPath = Get-RegValue -Path $ProductKey -Name $DllPathValue
+    $priorRecord = [string]$choice.Record
+    $recordName = $RecordPrefix + '\' + $choice.DeviceKey
+    $wrote = $false
+    $failure = $null
+    try {
+        [void](Register-InstalledDll -Path $target)
+        $wrote = $true
+        Write-Host ('repoint: registered ' + $dllName)
+        Set-StringValue -Path $ProductKey -Name $DllNameValue -Value $dllName
+        Write-Host ('repoint: ' + $DllNameValue + ' -> ' + $dllName)
+        Set-StringValue -Path $ProductKey -Name $DllPathValue -Value $target
+        Write-Host ('repoint: ' + $DllPathValue + ' -> ' + $target)
+        $recordText = Format-OriginalRecord -SlotName $parsed.slot -Displaced $parsed.displaced -BackupPath $parsed.backup -DllName $dllName -FxKey $parsed.fxKey
+        Set-StringValue -Path $ProductKey -Name $recordName -Value $recordText
+        Write-Host ('repoint: ' + $recordName + ' -> ' + $dllName)
+    } catch {
+        $failure = $_
+    }
+    if ($wrote) { Restart-AudioService -NoRestart:$NoRestartArg }
+    if ($null -eq $failure) {
+        try {
+            Invoke-Verify -ClsidArg $ClsidArg
+        } catch {
+            $failure = $_
+        }
+    }
+    if ($null -ne $failure) {
+        $undoProblems = New-Object System.Collections.ArrayList
+        if ($wrote) {
+            # A repoint that fails after writing must leave the install as it was (review I6):
+            # put back the previous values and record, and drop the new registration.
+            try {
+                if ($null -ne $priorDllName) { Set-StringValue -Path $ProductKey -Name $DllNameValue -Value ([string]$priorDllName) } else { [void](Remove-Value -Path $ProductKey -Name $DllNameValue) }
+                if ($null -ne $priorDllPath) { Set-StringValue -Path $ProductKey -Name $DllPathValue -Value ([string]$priorDllPath) } else { [void](Remove-Value -Path $ProductKey -Name $DllPathValue) }
+                Set-StringValue -Path $ProductKey -Name $recordName -Value $priorRecord
+            } catch { [void]$undoProblems.Add($_.Exception.Message) }
+            try { [void](Unregister-ApoDll -InstallDir (Split-Path -Path $target -Parent) -DllName $dllName) } catch { [void]$undoProblems.Add($_.Exception.Message) }
+        }
+        if ($undoProblems.Count -eq 0) {
+            Write-Host ('installer: repoint failed: ' + $failure.Exception.Message + ' (the change was undone)')
+        } else {
+            Write-Host ('installer: repoint failed: ' + $failure.Exception.Message + ' (undo incomplete: ' + (@($undoProblems) -join '; ') + '; run Repair)')
+        }
+        return $ExitFailure
+    }
+    Write-Host ('repoint: ok - ' + $choice.DeviceKey + ' slot ' + $parsed.slot + ' -> ' + $dllName)
+    return 0
+}
+
+function Invoke-RestoreOne {
+    param([string]$DeviceKey, [string]$Record)
+    $parsed = Read-OriginalRecord -Text $Record
+    if ([string]::IsNullOrWhiteSpace($parsed.backup)) { throw ('no backup path recorded for device ' + $DeviceKey) }
+    if (-not (Test-Path -LiteralPath $parsed.backup)) { throw ('recorded backup folder is missing: ' + $parsed.backup) }
+    # Restoring the slot without restoring the audio guard would leave the signature check off
+    # after a rollback that had turned it off (review I4).
+    [void](Restore-GuardFromRecord)
+    $regFile = Join-Path -Path $parsed.backup -ChildPath 'FxProperties.reg'
+    $stateFile = Join-Path -Path $parsed.backup -ChildPath 'state.json'
+    if (Test-Path -LiteralPath $regFile) {
+        & reg.exe import $regFile | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('registry import failed: ' + $regFile) }
+    } elseif (Test-Path -LiteralPath $stateFile) {
+        $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        $fxKey = [string]$parsed.fxKey
+        if ([string]::IsNullOrWhiteSpace($fxKey)) { $fxKey = [string]$state.fxKey }
+        foreach ($name in $SlotOrder) {
+            $values = Get-Prop -InputObject $state.values -Name $name
+            if ($null -ne $values) { Set-MultiString -Path $fxKey -Name (Get-SlotValueName -SlotName $name) -Values @($values) }
+        }
+    } else {
+        throw ('backup folder holds neither FxProperties.reg nor state.json: ' + $parsed.backup)
+    }
+    if (Test-Path -LiteralPath $stateFile) {
+        $modeState = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        $modeAdded = $null -ne $modeState.PSObject.Properties['modePresent']
+        if ($modeAdded -and -not [bool]$modeState.modePresent) {
+            $modeFxKey = [string]$parsed.fxKey
+            if ([string]::IsNullOrWhiteSpace($modeFxKey)) { $modeFxKey = [string]$modeState.fxKey }
+            if (-not [string]::IsNullOrWhiteSpace($modeFxKey)) {
+                [void](Remove-Value -Path $modeFxKey -Name (Get-ModeSetValueName -SlotName ([string]$parsed.slot)))
+            }
+        }
+    }
+    [void](Unregister-ApoDll -InstallDir $ApoDir -DllName $parsed.dll)
+    return ('restored ' + $DeviceKey + ' from ' + $parsed.backup)
+}
+
+function Invoke-RestoreAll {
+    param([string]$ClsidArg = '', [switch]$NoRestartArg)
+    $records = Get-OriginalRecords
+    if ($records.Count -eq 0) {
+        Write-Host 'restore: no recorded device; nothing to do'
+        return 0
+    }
+    $failed = 0
+    foreach ($key in @($records.Keys)) {
+        try {
+            $line = Invoke-RestoreOne -DeviceKey $key -Record $records[$key]
+            Write-Host ('restore: ' + $line)
+        } catch {
+            $failed = $failed + 1
+            Write-Host ('installer: restore failed for ' + $key + ': ' + $_.Exception.Message)
+        }
+    }
+    Restart-AudioService -NoRestart:$NoRestartArg
+    if ($failed -gt 0) { return $ExitFailure }
+    return 0
+}
+
+function Invoke-Unregister {
+    param([string]$ClsidArg = '', [switch]$ApplyArg, [switch]$NoRestartArg)
+    if (-not $ApplyArg) {
+        Write-Host 'mode: dry run (no writes) - unregister would remove the effect and its install record'
+        return 0
+    }
+    $clsidValue = $ClsidArg
+    $body = {
+        $records = Get-OriginalRecords
+        foreach ($key in @($records.Keys)) {
+            $parsed = Read-OriginalRecord -Text $records[$key]
+            if ([string]::IsNullOrWhiteSpace($parsed.dll)) { continue }
+            [void](Unregister-ApoDll -InstallDir $ApoDir -DllName $parsed.dll)
+        }
+        $attribution = Remove-AttributedClsid -ClsidArg $clsidValue
+        Write-Host ('unregister: CLSID registry entries ' + $attribution)
+        [void](Restore-GuardFromRecord)
+        foreach ($key in @($records.Keys)) {
+            [void](Remove-Value -Path $ProductKey -Name ($RecordPrefix + '\' + $key))
+        }
+        [void](Remove-Value -Path $ProductKey -Name $DllNameValue)
+        [void](Remove-Value -Path $ProductKey -Name $DllPathValue)
+        [void](Remove-Value -Path $ProductKey -Name $ConsentValue)
+        [void](Remove-Value -Path $ProductKey -Name $GuardValue)
+        Write-Host 'unregister: install record removed'
+        $keyState = Remove-ProductKey -Path $ProductKey
+        if ($keyState -eq 'denied') {
+            Write-Host ('unregister: warning - could not delete ' + $ProductKeyName + ' (access denied); remove it by hand if it stays')
+        } else {
+            Write-Host ('unregister: install record key ' + $keyState)
+        }
+    }.GetNewClosure()
+    try {
+        Invoke-WithRestart -Body $body -NoRestart:$NoRestartArg
+    } catch {
+        Write-Host ('installer: unregister failed: ' + $_.Exception.Message)
+        return $ExitFailure
+    }
+    return 0
+}
+
+$scriptExitCode = 0
+$consentValue = Get-ConsentValue -EnvironmentValue $env:ACCEPT_UNSIGNED
+$isAdmin = Test-Admin
+try {
+    switch ($Action) {
+        'Probe' {
+            Invoke-Probe -ClsidArg $Clsid
+            $scriptExitCode = 0
+        }
+        'Apply' {
+            $scriptExitCode = Invoke-Apply -EndpointGuidArg $EndpointGuid -SlotArg $Slot -ClsidArg $Clsid -DllPathArg $DllPath -BackupRootArg $BackupDir -AllowUnsignedArg:$AllowUnsigned -NoRestartArg:$NoRestart -ApplyArg:$Apply -ConsentArg $consentValue -IsAdminArg $isAdmin
+        }
+        'Verify' {
+            Invoke-Verify -ClsidArg $Clsid
+            $scriptExitCode = 0
+        }
+        'Restore' {
+            $scriptExitCode = Invoke-RestoreAll -ClsidArg $Clsid -NoRestartArg:$NoRestart
+        }
+        'Unregister' {
+            $scriptExitCode = Invoke-Unregister -ClsidArg $Clsid -ApplyArg:$Apply -NoRestartArg:$NoRestart
+        }
+        'Repoint' {
+            $scriptExitCode = Invoke-Repoint -EndpointGuidArg $EndpointGuid -DllPathArg $DllPath -ClsidArg $Clsid -AllowUnsignedArg:$AllowUnsigned -NoRestartArg:$NoRestart -ApplyArg:$Apply -ConsentArg $consentValue -IsAdminArg $isAdmin
+        }
+    }
+} catch {
+    Write-Host ('installer: ' + $_.Exception.Message)
+    $scriptExitCode = $ExitFailure
+}
+exit $scriptExitCode

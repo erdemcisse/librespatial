@@ -1,0 +1,47 @@
+LibreSpatial
+Copyright 2026 the LibreSpatial contributors
+https://github.com/erdemcisse/librespatial
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Products that include or are derived from LibreSpatial must carry this NOTICE
+file (Apache-2.0 section 4(d)).
+
+===============================================================================
+Bundled or referenced third-party components and data
+===============================================================================
+
+1) SADIE II database (default HRTF set, bundled by the installer)
+   Spatial Audio for Domestic Interactive Entertainment II, University of York.
+   Licence: Apache License 2.0.
+   https://www.york.ac.uk/sadie-project/database.html
+   The set is redistributed unmodified apart from format conversion
+   (.oshr container) and sample-rate selection.
+
+2) MIT KEMAR HRTF measurements (optional fallback set)
+   Bill Gardner and Keith Martin, MIT Media Laboratory, 1994.
+   Original notice, reproduced verbatim:
+     "This data is Copyright 1994 by the MIT Media Lab.
+      It is provided free with no restrictions on use, provided the authors
+      are cited when the data is used in any research or commercial application."
+   Citation: W. G. Gardner and K. D. Martin, "HRTF Measurements of a KEMAR
+   Dummy-Head Microphone", MIT Media Lab Perceptual Computing Technical Report
+   #280, 1994.
+
+3) microsoft/Windows-driver-samples — SwapAPO / SYSVAD APO sample code
+   Files live only under apo/vendor/microsoft/ and are marked MS-PL.
+   Microsoft Public License (Ms-PL). https://opensource.microsoft.com/ms-pl/
+
+4) KissFFT (BSD-3-Clause), Copyright (c) 2003-2010 Mark Borgerding.
+   https://github.com/mborgerding/kissfft
+
+5) libmysofa (BSD-3-Clause), Copyright (c) 2016-2017 Symonics GmbH,
+   Christian Hoene. Used only by tools/hrtf-convert, never shipped in the APO.
+   https://github.com/hoene/libmysofa
+
+===============================================================================
+Trademarks
+===============================================================================
+"Windows" is a trademark of Microsoft Corporation. No other product or company
+name appears in this project's documentation. LibreSpatial claims no affiliation
+with, endorsement by, or compatibility with any commercial audio product, and it
+decodes no proprietary bitstream or data format.

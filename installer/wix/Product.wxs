@@ -1,0 +1,317 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!--
+  LibreSpatial installer package (work package WP5).
+
+  Built with the WiX Toolset that the repo pins in .config/dotnet-tools.json:
+  WiX 7.0.1 (MS-RL, .NET Foundation), licence and sources recorded in LICENSING.md.
+  WiX extensions used by this package: NONE. Every custom action is a core type 19
+  (error) or type 34 (directory + ExeCommand) action, so no extension needs to be
+  added to the tool cache or listed in LICENSING.md.
+
+  Build: powershell -NoProfile -ExecutionPolicy Bypass -File installer\wix\build.ps1 -Version 0.2.1
+  (or: dotnet tool run wix build installer\wix\Product.wxs installer\wix\Dialogs.wxs
+        -arch x64 -acceptEula wix7 -d Version=0.2.1 -o build-msi\LibreSpatial-0.2.1-x64.msi)
+
+  Contract: docs/INSTALL.md. The package never encodes endpoint logic in its tables:
+  every machine change goes through installer\Install.ps1, which is installed next to
+  the product and called with -Action Apply / Verify / Restore / Unregister.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <?ifndef Version ?>
+  <?define Version="0.1.0"?>
+  <?endif?>
+
+  <Package Name="LibreSpatial"
+           Manufacturer="LibreSpatial"
+           Version="$(var.Version)"
+           UpgradeCode="{3E7C5F10-8A4D-4C21-9B6E-7D0F2A5C8B41}"
+           Language="1033"
+           Codepage="65001"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <!-- One fixed UpgradeCode above. A major upgrade removes the old product at
+         afterInstallInitialize, before the new files are installed: the old uninstall skips its
+         Restore during an upgrade, so the device keeps its effect and a loaded DLL is never
+         overwritten in place. A downgrade is refused with the message below. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of LibreSpatial is already installed."
+                  Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Public properties. TARGET_ENDPOINT is the one device this package touches (D6);
+         ACCEPT_UNSIGNED is the consent switch (D5). Neither has a default value. -->
+    <Property Id="ACCEPT_UNSIGNED" Secure="yes" />
+    <!-- The endpoint id of the device this product was installed for. Apply writes it into
+         the install record, and an upgrade reads it back here (review U2). -->
+    <Property Id="TARGET_ENDPOINT" Secure="yes">
+      <RegistrySearch Id="TargetEndpointReg" Root="HKLM" Key="SOFTWARE\LibreSpatial" Name="EndpointGuid" Type="raw" />
+    </Property>
+    <Property Id="START_TRAY" Value="1" Secure="yes" />
+
+    <!-- No reboot, no Restart Manager dialog, no 3010: the effect DLL is installed under a
+         version-specific name, so nothing the audio engine holds is replaced in place. -->
+    <Property Id="DefaultUIFont" Value="InstallerFont" />
+    <Property Id="ErrorDialog" Value="ErrorDlg" />
+
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="MSIDISABLERMRESTART" Value="1" />
+    <Property Id="REBOOT" Value="ReallySuppress" />
+
+    <!-- .NET 10 Desktop Runtime (x64) probe (D2). Two independent searches because a machine
+         can carry the runtime without the sharedfx registry key: the registry value written
+         by the runtime installer, and the file itself one level below the shared root.
+         FileSearch Version="10.0.0.0" accepts any 10.x build and rejects older majors. -->
+    <Property Id="DOTNETDESKTOPRUNTIME_REG">
+      <RegistrySearch Id="DotNetDesktopRuntimeReg"
+                      Root="HKLM"
+                      Key="SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
+                      Name="Version"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <Property Id="DOTNETDESKTOPRUNTIME_FILE">
+      <DirectorySearch Id="DotNetDesktopRuntimeDir"
+                       Path="[ProgramFiles64Folder]dotnet\shared\Microsoft.WindowsDesktop.App"
+                       Depth="1">
+        <FileSearch Id="DotNetDesktopRuntimeFile"
+                    Name="Microsoft.WindowsDesktop.App.dll"
+                    MinVersion="10.0.0.0"
+                    MaxVersion="11.0.0.0" />
+      </DirectorySearch>
+    </Property>
+
+    <Launch Condition="DOTNETDESKTOPRUNTIME_REG OR DOTNETDESKTOPRUNTIME_FILE"
+            Message="LibreSpatial needs the .NET 10 Desktop Runtime (x64). Install it from https://dotnet.microsoft.com/download/dotnet/10.0 and run Setup again." />
+    <Launch Condition="TARGET_ENDPOINT OR Installed OR REMOVE"
+            Message="LibreSpatial installs into one output device. On a first install pass TARGET_ENDPOINT=&quot;{device-id}&quot; on the command line (the tray does it for you); an upgrade reads it from the install record." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="LibreSpatial">
+
+        <!-- The effect DLL carries the package version in its file name so an upgrade can
+             drop a new file next to the loaded one instead of replacing it. -->
+        <Component Id="CmpApoDll" Guid="*">
+          <File Id="ApoDll"
+                Source="build-apo\Release\LibreSpatialApo.dll"
+                Name="LibreSpatialApo-$(var.Version).dll"
+                KeyPath="yes" />
+        </Component>
+
+        <Component Id="CmpTrayExe" Guid="{0D5F2C64-6B93-4A47-9F2E-1C8B7E3D5A26}">
+          <File Id="TrayExe"
+                Source="app\LibreSpatial.Tray\bin\Release\net10.0-windows\LibreSpatialTray.exe"
+                KeyPath="yes" />
+          <File Id="TrayDll"
+                Source="app\LibreSpatial.Tray\bin\Release\net10.0-windows\LibreSpatialTray.dll"
+                KeyPath="no" />
+          <File Id="TrayDeps"
+                Source="app\LibreSpatial.Tray\bin\Release\net10.0-windows\LibreSpatialTray.deps.json"
+                KeyPath="no" />
+          <File Id="TrayRuntimeConfig"
+                Source="app\LibreSpatial.Tray\bin\Release\net10.0-windows\LibreSpatialTray.runtimeconfig.json"
+                KeyPath="no" />
+        </Component>
+
+        <!-- The self-update hand-off: the tray launches osupdate.exe from the install
+             directory, so the package has to carry it and the library it calls (review U1). -->
+        <!-- One component per file: the WiX compiler refuses a generated component GUID when a
+             versioned file other than the keypath sits in it (review F-WP10-2). -->
+        <Component Id="CmpUpdaterExe" Guid="*">
+          <File Id="UpdaterExe"
+                Source="app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.exe"
+                KeyPath="yes" />
+        </Component>
+        <Component Id="CmpUpdaterExeDll" Guid="*">
+          <File Id="UpdaterExeDll"
+                Source="app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.dll"
+                KeyPath="yes" />
+        </Component>
+        <Component Id="CmpUpdaterDeps" Guid="*">
+          <File Id="UpdaterDeps"
+                Source="app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.deps.json"
+                KeyPath="yes" />
+        </Component>
+        <Component Id="CmpUpdaterRuntimeConfig" Guid="*">
+          <File Id="UpdaterRuntimeConfig"
+                Source="app\LibreSpatial.Updater.Cli\bin\Release\net10.0\osupdate.runtimeconfig.json"
+                KeyPath="yes" />
+        </Component>
+        <Component Id="CmpUpdaterLib" Guid="*">
+          <File Id="UpdaterLib"
+                Source="app\LibreSpatial.Updater\bin\Release\net10.0\LibreSpatial.Updater.dll"
+                KeyPath="yes" />
+        </Component>
+
+        <!-- The installation logic itself, so the custom actions below always run the copy
+             that belongs to the installed version. -->
+        <Directory Id="INSTALLERDIR" Name="installer">
+          <Component Id="CmpInstallScript" Guid="{7A61B4E2-3C5D-4F80-9A17-2E6D4C8B1F53}">
+            <File Id="InstallScript" Source="installer\Install.ps1" KeyPath="yes" />
+            <File Id="RunActionScript" Source="installer\wix\RunAction.ps1" KeyPath="no" />
+          </Component>
+        </Directory>
+
+        <Component Id="CmpAutostart" Guid="*">
+          <RegistryValue Id="RunValue"
+                         Root="HKLM"
+                         Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                         Name="LibreSpatial"
+                         Type="string"
+                         Value="&quot;[INSTALLDIR]LibreSpatialTray.exe&quot;"
+                         KeyPath="yes" />
+        </Component>
+
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Product" Title="LibreSpatial" Level="1" AllowAbsent="no">
+      <ComponentRef Id="CmpApoDll" />
+      <ComponentRef Id="CmpTrayExe" />
+      <ComponentRef Id="CmpUpdaterExe" />
+      <ComponentRef Id="CmpUpdaterExeDll" />
+      <ComponentRef Id="CmpUpdaterDeps" />
+      <ComponentRef Id="CmpUpdaterRuntimeConfig" />
+      <ComponentRef Id="CmpUpdaterLib" />
+      <ComponentRef Id="CmpInstallScript" />
+      <ComponentRef Id="CmpAutostart" />
+    </Feature>
+
+    <!-- ============================ custom actions ============================ -->
+
+    <!-- D5: a silent install without ACCEPT_UNSIGNED=1 is a user exit (1602) before anything
+         is written. An install with a UI is gated by the consent dialog in Dialogs.wxs, and
+         declining there is also 1602. This is a type 19 action, not a launch condition,
+         because a launch condition would end the install with 1603. -->
+    <CustomAction Id="RequireUnsignedConsent" Error="1602" />
+
+    <!-- Apply: deferred, elevated, inside the transaction. -AllowUnsigned is passed only on a
+         path that RequireUnsignedConsent has already gated on ACCEPT_UNSIGNED=1, and the same
+         consent is exported to Install.ps1 as ACCEPT_UNSIGNED=1 for its own consent record. -->
+    <CustomAction Id="ApplyApo"
+                  Directory="System64Folder"
+                                    ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Apply -EndpointGuid &quot;[TARGET_ENDPOINT]&quot; -DllFile &quot;LibreSpatialApo-$(var.Version).dll&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- Rollback of Apply: put the endpoint back the way the backup says. Runs inside the
+         transaction, before RemoveFiles, so the installed script is still on disk. -->
+    <CustomAction Id="RollbackApply"
+                  Directory="System64Folder"
+                                    ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Restore"
+                  Execute="rollback"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- Verify after Apply: the device must report our class id. Fails the transaction (and
+         therefore rolls Apply back) when Install.ps1 reports a mismatch. -->
+    <CustomAction Id="VerifyApo"
+                  Directory="System64Folder"
+                                    ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Verify -EndpointGuid &quot;[TARGET_ENDPOINT]&quot; -DllFile &quot;LibreSpatialApo-$(var.Version).dll&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- WP5b: an upgrade re-points the registration at the new versioned DLL. The old
+         product's own Restore/Unregister rows are skipped (UPGRADINGPRODUCTCODE), so this is
+         the only action that changes the endpoint or the class registration. -->
+    <CustomAction Id="RepointApo"
+                  Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Repoint -EndpointGuid &quot;[TARGET_ENDPOINT]&quot; -DllFile &quot;LibreSpatialApo-$(var.Version).dll&quot; -Apply -NoRestart"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- Rollback of Repoint: Restore is the safe rollback, it puts the endpoint back from the
+         newest backup instead of guessing what the old registration was. -->
+    <CustomAction Id="RollbackRepoint"
+                  Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Restore"
+                  Execute="rollback"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- Uninstall, and the rollback of a failed upgrade: restore the endpoint from the newest
+         backup and drop the guard value before any file is removed. -->
+    <CustomAction Id="RestoreApo"
+                  Directory="System64Folder"
+                                    ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Restore"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- Uninstall: drop the install record, still through Install.ps1 and still before the
+         installed files go away. -->
+    <CustomAction Id="UnregisterRecord"
+                  Directory="System64Folder"
+                                    ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Unregister"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- D7: the very last deferred action removes %ProgramData%\LibreSpatial, including
+         reparse points (deleted as entries, never followed) and user-writable config.
+         Registry values are not touched here: Install.ps1 removed them. -->
+    <CustomAction Id="PurgeData"
+                  Directory="System64Folder"
+                                    ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]installer\RunAction.ps1&quot; -Action Purge"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- UI only, never elevated: starts the tray in the signed-in user's session. -->
+    <CustomAction Id="StartTray"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[INSTALLDIR]LibreSpatialTray.exe&quot;"
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
+
+    <!-- ============================== sequences ============================== -->
+
+    <InstallExecuteSequence>
+      <!-- After the launch checks so a missing runtime is reported before the consent, and
+           before InstallInitialize so a declined install has written nothing. -->
+      <Custom Action="RequireUnsignedConsent" After="LaunchConditions" Condition="NOT ACCEPT_UNSIGNED AND NOT Installed" />
+      <Custom Action="RestoreApo" Sequence="3400" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UnregisterRecord" Sequence="3450" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RollbackApply" Sequence="4099" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="ApplyApo" Sequence="4100" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <!-- WP5b: an upgrade re-points the existing registration at the new DLL instead of running
+           Apply again (Apply refuses when our class is already registered). The rollback row is
+           scheduled before it, so a failed re-point restores from the newest backup. -->
+      <Custom Action="RollbackRepoint" Sequence="4104" Condition="WIX_UPGRADE_DETECTED AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RepointApo" Sequence="4105" Condition="WIX_UPGRADE_DETECTED AND NOT UPGRADINGPRODUCTCODE" />
+      <!-- Verify covers the fresh install, the upgrade and the repair path; a repair never
+           touches the backups, it only checks what the device reports. -->
+      <Custom Action="VerifyApo" Sequence="4200" Condition="NOT Installed OR (Installed AND REINSTALL)" />
+      <!-- Purge is scheduled before RemoveFiles (3500) because it runs the installed wrapper,
+           which RemoveFiles deletes; %ProgramData% is not MSI-managed, so this is still the
+           last of the uninstall's own actions and it still happens after Restore/Unregister. -->
+      <Custom Action="PurgeData" Sequence="3480" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <InstallUISequence>
+      <Show Dialog="ConsentDlg" After="CostFinalize" Condition="NOT Installed" />
+      <Show Dialog="ProgressDlg" Before="ExecuteAction" Condition="NOT Installed" />
+      <Show Dialog="FinishDlg" OnExit="success" Condition="NOT Installed" />
+      <Show Dialog="UserExit" OnExit="cancel" />
+      <Show Dialog="FatalError" OnExit="error" />
+      <!-- The consent page runs first and sets ACCEPT_UNSIGNED=1 when the box is ticked; the
+           check behind it then passes. A silent or passive install never shows the page and
+           reaches the execute-sequence copy of this check instead (exit 1602). -->
+      <Custom Action="RequireUnsignedConsent" After="ConsentDlg" Condition="NOT ACCEPT_UNSIGNED AND NOT Installed" />
+      <Custom Action="StartTray" Sequence="1500" Condition="START_TRAY=1 AND UILevel=5" />
+    </InstallUISequence>
+
+    <AdminUISequence>
+      <Show Dialog="FatalError" OnExit="error" />
+      <Show Dialog="UserExit" OnExit="cancel" />
+      <Show Dialog="Exit" OnExit="success" />
+    </AdminUISequence>
+
+  </Package>
+</Wix>
