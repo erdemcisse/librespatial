@@ -366,6 +366,12 @@ has not been pushed.
 | 238 | `gh run view 47353502030 --log` | 0 | the Windows `Unit checks` step runs under `pwsh.EXE` (PowerShell 7); `os_installer_check` starts `powershell` (5.1) from it - cause confirmed for row 236 | 2026-12-04 |
 | 239 | red, local stand-in for the runner: a scratch `Microsoft.PowerShell.Security` module (5.1's own cmdlets plus a types file adding `ObjectSecurity.Owner`/`Path`) placed first on `PSModulePath`; `ctest --test-dir build-apo -C Release -R os_installer_check --output-on-failure` | 8 | the same two failures as CI, same `The member ... is already present` message, `installer check: 2 failure(s)` | 2026-12-04 |
 | 240 | after `CMakeLists.txt` wraps the test in `cmake -E env --unset=PSModulePath`: `cmake --build build-apo --config Release`; the same ctest with the stand-in path; full `ctest --test-dir build-apo -C Release` | 0 / 0 / 0 | no warning or error lines; `100% tests passed out of 1`; `100% tests passed out of 10` | 2026-12-04 |
+| 241 | `gh run watch 47355311135 --exit-status` (CI on 3b96e76) | 0 | `conclusion: success`: build-and-test windows and ubuntu, updater, hygiene all pass - row 236 closed | 2026-12-04 |
+| 242 | red: `powershell -NoProfile -ExecutionPolicy Bypass -File tests/installer_check.ps1` with 5 new checks (path filter, empty path, repair call before the action switch, a 5.1 child with a PowerShell 7 style stand-in module as control and repaired) | 1 | `installer check: 5 failure(s)` - `Get-DesktopModulePath`/`Repair-DesktopModulePath` absent | 2026-12-04 |
+| 243 | after adding both functions to `installer/Install.ps1` and the call before the action switch | 1 | `1 failure(s)`: `the installer repairs the module path before any action` - a test bug: it matched the first `switch` in the file (inside a function); the check now looks for the top-level `switch ($Action)` and a call outside any function | 2026-12-04 |
+| 244 | same command after the test fix | 0 | `installer check: all checks passed (226 checks)` (221 before) | 2026-12-04 |
+| 245 | mutation: the `Repair-DesktopModulePath` call removed from `Install.ps1` in place, the check run, the bytes restored (SHA-256 compared) | 1 | `FAIL the installer repairs the module path before any action`, `1 failure(s)`; restored identical: True | 2026-12-04 |
+| 246 | `ctest --test-dir build-apo -C Release`; `python tests/release_check.py`; both gates | 0 / 0 / 0 / 0 | `100% tests passed out of 10`; 22 checks; `clean (104 file(s) considered)` / `104 files scanned, 0 finding(s)` | 2026-12-04 |
 
 ## The task in progress
 
@@ -509,12 +515,11 @@ each package are in audit section 5.
 
 ## Open defects and known risks
 
-- **Windows PowerShell 5.1 started from PowerShell 7 inherits its `PSModulePath`** and fails on
-  the first `Get-Acl`/`Set-Acl` (rows 236-240). The test is fixed; `installer/Install.ps1` is
-  not: a user who runs `powershell -File installer\Install.ps1` from a PowerShell 7 window will
-  hit the same error in the ACL step. The MSI path (msiexec -> `[System64Folder]` powershell) is
-  not affected. Fix candidate for the installer owner: re-launch with `PSModulePath` unset, or
-  document running it from Windows PowerShell.
+- **Fixed 2026-12-04: Windows PowerShell 5.1 started from PowerShell 7 inherited its
+  `PSModulePath`** and failed on the first `Get-Acl`/`Set-Acl` (rows 236-246). The ctest
+  entry unsets it; `installer/Install.ps1` drops the PowerShell 7 entries itself
+  (`Repair-DesktopModulePath`, before the action switch). Proven offline with a stand-in
+  module, not with a real PowerShell 7 window: this machine has none.
 
 - **Independent review 2026-12-04: [`docs/REVIEW-2026-12-04.md`](REVIEW-2026-12-04.md).**
   Offline evidence reproduces, but 7 critical items (MSI Apply throws under strict mode, 32-bit

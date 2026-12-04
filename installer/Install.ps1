@@ -79,6 +79,23 @@ $ExitFailure = 1
 $ExitDeclined = 1602
 $ExitElevationRefused = 1223
 
+# Windows PowerShell 5.1 started from a PowerShell 7 window inherits PowerShell 7's module
+# path; the first Get-Acl then loads the 7.x security module, whose type data collides with
+# 5.1's ("member ... is already present"). Keep only the entries 5.1 can use.
+function Get-DesktopModulePath {
+    param([string]$PathText)
+    if ([string]::IsNullOrEmpty($PathText)) { return '' }
+    $kept = @($PathText.Split(';') | Where-Object {
+            ($_ -ne '') -and ($_ -notmatch '(^|\\)PowerShell\\')
+        })
+    return ($kept -join ';')
+}
+
+function Repair-DesktopModulePath {
+    if ($PSVersionTable.PSEdition -ne 'Desktop') { return }
+    $env:PSModulePath = Get-DesktopModulePath -PathText $env:PSModulePath
+}
+
 function Get-Prop {
     param($InputObject, [string]$Name)
     if ($null -eq $InputObject) { return $null }
@@ -1510,6 +1527,7 @@ function Invoke-Unregister {
 }
 
 $scriptExitCode = 0
+Repair-DesktopModulePath
 $consentValue = Get-ConsentValue -EnvironmentValue $env:ACCEPT_UNSIGNED
 $isAdmin = Test-Admin
 try {

@@ -780,6 +780,63 @@ $ProductKey = $u3SavedProduct
 Remove-Item -LiteralPath $u3Guard -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $u3Product -Recurse -Force -ErrorAction SilentlyContinue
 
+# PowerShell 7 module path inherited by Windows PowerShell 5.1: started from a PowerShell 7
+# window, 5.1 loads the 7.x security module and its first Get-Acl fails with
+# "member ... is already present" (STATUS rows 236-240).
+$ps7Sample = 'C:\Users\u\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;c:\program files\powershell\7\Modules;C:\Users\u\Documents\WindowsPowerShell\Modules;C:\Program Files\WindowsPowerShell\Modules;C:\WINDOWS\system32\WindowsPowerShell\v1.0\Modules;D:\Tools\Modules'
+$ps7Filtered = ''
+if (Get-Command -Name Get-DesktopModulePath -ErrorAction SilentlyContinue) { $ps7Filtered = Get-DesktopModulePath -PathText $ps7Sample }
+Expect 'module path drops the PowerShell 7 entries and keeps the rest in order' $ps7Filtered 'C:\Users\u\Documents\WindowsPowerShell\Modules;C:\Program Files\WindowsPowerShell\Modules;C:\WINDOWS\system32\WindowsPowerShell\v1.0\Modules;D:\Tools\Modules'
+$ps7Empty = 'unset'
+if (Get-Command -Name Get-DesktopModulePath -ErrorAction SilentlyContinue) { $ps7Empty = Get-DesktopModulePath -PathText '' }
+Expect 'an empty module path stays empty' $ps7Empty ''
+
+# the script body repairs the path before the action switch runs
+function Test-OutsideFunction {
+    param($Node)
+    for ($p = $Node.Parent; $null -ne $p; $p = $p.Parent) {
+        if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $false }
+    }
+    return $true
+}
+$switchNode = $ast.Find({ param($node) ($node -is [System.Management.Automation.Language.SwitchStatementAst]) -and ($node.Condition.Extent.Text -eq '$Action') -and (Test-OutsideFunction $node) }, $true)
+$repairCall = $ast.Find({ param($node) ($node -is [System.Management.Automation.Language.CommandAst]) -and ($node.GetCommandName() -eq 'Repair-DesktopModulePath') -and (Test-OutsideFunction $node) }, $true)
+$repairBeforeSwitch = ($null -ne $repairCall) -and ($null -ne $switchNode) -and ($repairCall.Extent.StartOffset -lt $switchNode.Extent.StartOffset)
+Expect 'the installer repairs the module path before any action' $repairBeforeSwitch 'True'
+
+# behaviour in a real Windows PowerShell 5.1 child with a PowerShell 7 style stand-in module
+$ps7Modules = Join-Path $sandboxRoot 'PowerShell\7\Modules'
+$standIn = Join-Path $ps7Modules 'Microsoft.PowerShell.Security'
+[void][System.IO.Directory]::CreateDirectory($standIn)
+$securityManifest = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+$standInManifest = ([System.IO.File]::ReadAllText($securityManifest)) -replace 'ModuleVersion\s*=\s*"[^"]*"', 'ModuleVersion="7.0.0.0"'
+$standInManifest = $standInManifest.TrimEnd().TrimEnd('}') + "TypesToProcess=`"Security.types.ps1xml`"`r`n}`r`n"
+[System.IO.File]::WriteAllText((Join-Path $standIn 'Microsoft.PowerShell.Security.psd1'), $standInManifest)
+$standInTypes = '<?xml version="1.0" encoding="utf-8" ?><Types><Type><Name>System.Security.AccessControl.ObjectSecurity</Name><Members><ScriptProperty><Name>Owner</Name><GetScriptBlock>''stand-in''</GetScriptBlock></ScriptProperty></Members></Type></Types>'
+[System.IO.File]::WriteAllText((Join-Path $standIn 'Security.types.ps1xml'), $standInTypes)
+$childScript = Join-Path $sandboxRoot 'ps7-child.ps1'
+$childText = @'
+param([string]$Installer, [string]$Mode)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$null)
+foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { Invoke-Expression $node.Extent.Text }
+if ($Mode -eq 'repaired') { Repair-DesktopModulePath }
+try { [void](Get-Acl -LiteralPath $env:SystemRoot -ErrorAction Stop); 'acl ok' } catch {
+    $aclMessage = $_.Exception.Message
+    $why = ''
+    try { Import-Module Microsoft.PowerShell.Security -ErrorAction Stop } catch { $why = $_.Exception.Message }
+    'acl failed: ' + $aclMessage + ' | ' + $why
+}
+'@
+[System.IO.File]::WriteAllText($childScript, $childText)
+$systemPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$savedModulePath = $env:PSModulePath
+$env:PSModulePath = $ps7Modules + ';' + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+$controlOutput = (& $systemPowerShell -NoProfile -ExecutionPolicy Bypass -File $childScript -Installer $Script -Mode control | Out-String).Trim()
+$repairedOutput = (& $systemPowerShell -NoProfile -ExecutionPolicy Bypass -File $childScript -Installer $Script -Mode repaired | Out-String).Trim()
+$env:PSModulePath = $savedModulePath
+Expect 'the stand-in breaks Get-Acl without the repair (control)' ($controlOutput -like 'acl failed:*already present*') 'True'
+Expect 'Get-Acl works after the repair with a PowerShell 7 module path' $repairedOutput 'acl ok'
+
 Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures -gt 0) {
     Write-Host ('installer check: ' + $script:Failures + ' failure(s)')
