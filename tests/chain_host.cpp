@@ -72,6 +72,30 @@ int MarkerCount(const std::wstring& path, const char* needle) {
     return count;
 }
 
+// The instrumented APO writes one "> Name this=..." line on entry and one
+// "< Name hr=0x... refs=..." line on exit for every engine-facing entry point, into the directory
+// LIBRESPATIAL_LOG_DIR names (CMake points every APO test at build-apo/test-logs). Reading that
+// file back is the only way a check here can prove the lines exist: the live run's last line only
+// identifies the fatal call if the lines around it are known to be written.
+std::string ReadApoLog() {
+    wchar_t directory[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"LIBRESPATIAL_LOG_DIR", directory, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    const std::wstring path = std::wstring(directory) + L"\\apo.log";
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) return {};
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+bool LogHas(const std::string& log, const std::string& needle) {
+    return log.find(needle) != std::string::npos;
+}
+
+// Every line starts with "[pid] " (apo_log.cpp prefixes it). Matching our own pid keeps the
+// checks honest across runs: the file is appended to, so an older run's instrumented line must not
+// satisfy this run's contract.
+std::string PidTag() { return "[" + std::to_string(GetCurrentProcessId()) + "] "; }
+
 // One APOProcess pass over a block of the given frame count. What the buffer must contain depends
 // on the mode: bypassed, the child's halving is visible on every sample; engaged, a block shorter
 // than the chain's 128 frames is the adapter's delay and comes out silent. The result reports
@@ -237,26 +261,36 @@ int main(int argc, char** argv) {
     pcm_extensible.SetSubFormat(kSubtypePcm);
 
     if (apo != nullptr) {
-        IAudioMediaType* closest = reinterpret_cast<IAudioMediaType*>(0x1);
+        // Documented contract: an accepted format is handed back through the out-parameter, so the
+        // pointer is never null beside S_OK. Live audiodg run: S_OK with null there made the engine
+        // fail the stream before it ever called LockForProcess.
+        IAudioMediaType* closest = nullptr;
         Check(SUCCEEDED(apo->IsInputFormatSupported(nullptr, &plain_type, &closest)) &&
-                  closest == nullptr,
-              "plain IEEE-float media type accepted, closest-match null");
+                  closest == static_cast<IAudioMediaType*>(&plain_type),
+              "plain IEEE-float media type accepted, the requested format handed back");
+        if (closest != nullptr) closest->Release();
+        closest = nullptr;
         Check(SUCCEEDED(apo->IsInputFormatSupported(nullptr, &in_type, &closest)) &&
-                  closest == nullptr,
+                  closest == static_cast<IAudioMediaType*>(&in_type),
               "EXTENSIBLE float media type accepted (audit A30)");
-        Check(SUCCEEDED(apo->IsInputFormatSupported(nullptr, &stereo_44, &closest)),
+        if (closest != nullptr) closest->Release();
+        closest = nullptr;
+        Check(SUCCEEDED(apo->IsInputFormatSupported(nullptr, &stereo_44, &closest)) &&
+                  closest == static_cast<IAudioMediaType*>(&stereo_44),
               "44.1 kHz accepted");
+        if (closest != nullptr) closest->Release();
+        closest = nullptr;
         Check(apo->IsInputFormatSupported(nullptr, &pcm_extensible, &closest) ==
                   APOERR_FORMAT_NOT_SUPPORTED,
               "EXTENSIBLE with a PCM subformat is refused");
-        Check(SUCCEEDED(apo->IsInputFormatSupported(nullptr, &four_channel, nullptr)),
+        Check(apo->IsInputFormatSupported(nullptr, &four_channel, nullptr) == S_OK,
               "four channels accepted (kMaxChannels is 8)");
         FakeMediaType ten_channel(10, 48000, true);
         Check(apo->IsInputFormatSupported(nullptr, &ten_channel, nullptr) ==
                   APOERR_FORMAT_NOT_SUPPORTED,
               "ten channels refused");
         Check(apo->IsInputFormatSupported(nullptr, &in_type, nullptr) == S_OK,
-              "EXTENSIBLE accepted again with a null closest-match pointer");
+              "EXTENSIBLE accepted again with a null out-pointer");
         // Negotiation must not promise a channel change it will refuse at lock time.
         Check(apo->IsInputFormatSupported(&four_channel, &in_type, &closest) ==
                   APOERR_FORMAT_NOT_SUPPORTED,
@@ -346,6 +380,28 @@ int main(int argc, char** argv) {
     // proves the RT path reached the child; the three passes are checked above by ProcessBlock's
     // return value.
     Check(MarkerCount(marker_path, "process") == 1, "child received APOProcess");
+
+    // Instrumentation contract: the trace has to be in the log before the crash hunt can read the
+    // live file. Missing lines here mean the next live run dies silently again.
+    const std::string apo_log = ReadApoLog();
+    const std::string tag = PidTag();
+    Check(!apo_log.empty(), "instrumentation: the APO wrote a log under LIBRESPATIAL_LOG_DIR");
+    Check(LogHas(apo_log, tag + "> Initialize this="), "instrumentation: Initialize entry line");
+    Check(LogHas(apo_log, tag + "< Initialize hr=0x00000000"),
+          "instrumentation: Initialize exit line");
+    Check(LogHas(apo_log, tag + "> LockForProcess this="),
+          "instrumentation: LockForProcess entry line");
+    Check(LogHas(apo_log, tag + "< LockForProcess hr=0x00000000"),
+          "instrumentation: LockForProcess exit line");
+    Check(LogHas(apo_log, tag + "< UnlockForProcess hr=0x00000000"),
+          "instrumentation: UnlockForProcess exit line");
+    Check(LogHas(apo_log, tag + "> GetLatency this="), "instrumentation: GetLatency entry line");
+    Check(LogHas(apo_log, tag + "> GetEffectsList this="),
+          "instrumentation: GetEffectsList entry line");
+    Check(LogHas(apo_log, tag + "> IsInputFormatSupported this="),
+          "instrumentation: IsInputFormatSupported entry line");
+    Check(LogHas(apo_log, tag + "> QueryInterface this="),
+          "instrumentation: QueryInterface entry line");
 
     if (rt != nullptr) rt->Release();
     if (config != nullptr) config->Release();

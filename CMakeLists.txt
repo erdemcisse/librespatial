@@ -142,6 +142,16 @@ if(BUILD_APO)
            "{c1d0f0a0-1111-4b2b-9a10-0000aabbccdd}"
            "${CMAKE_CURRENT_BINARY_DIR}/chain-marker.txt")
 
+  # The aggregation contract audiodg relies on, plus the engine's call order between Initialize and
+  # LockForProcess - the window the live run died in. The fake outer counts only its own
+  # references, so an AddRef that lands on the inner object instead is visible as a missing one.
+  add_executable(os_aggregation tests/aggregation.cpp)
+  target_include_directories(os_aggregation PRIVATE ${WDK_APO_KM_DIR})
+  target_link_libraries(os_aggregation PRIVATE ole32)
+  add_dependencies(os_aggregation osapo_test MockChildApo)
+  add_test(NAME os_aggregation COMMAND os_aggregation $<TARGET_FILE:osapo_test> $<TARGET_FILE:MockChildApo>
+           "{c1d0f0a0-1111-4b2b-9a10-0000aabbccdd}")
+
   # The paths the chain host cannot reach: a call before the engine locks the APO, and a call
   # with no child effect (review A24).
   add_executable(os_chain_edge tests/chain_edge.cpp)
@@ -177,7 +187,8 @@ if(BUILD_APO)
   # file the live check greps (review D-WP9-1).
   set(OS_TEST_PROGRAMDATA "${CMAKE_CURRENT_BINARY_DIR}/test-programdata")
   file(MAKE_DIRECTORY "${OS_TEST_PROGRAMDATA}/LibreSpatial/logs")
-  set_tests_properties(os_apo_smoke os_chain_host os_chain_edge os_chain_flags os_chain_inplace PROPERTIES
+  set_tests_properties(os_apo_smoke os_chain_host os_chain_edge os_chain_flags os_chain_inplace
+                       os_aggregation PROPERTIES
                        ENVIRONMENT "LIBRESPATIAL_LOG_DIR=${OS_TEST_LOG_DIR};ProgramData=${OS_TEST_PROGRAMDATA}")
 
   # Live evidence harness for step 1e: needs a real endpoint, so it is built but not a test.
@@ -287,6 +298,76 @@ if(BUILD_APO AND BUILD_TESTING)
                        os_chain_edge_engaged os_chain_flags_engaged os_chain_inplace_engaged
                        PROPERTIES ENVIRONMENT
                        "LIBRESPATIAL_LOG_DIR=${OS_TEST_LOG_DIR};ProgramData=${OS_TEST_PROGRAMDATA}")
+endif()
+
+# WP14 c (appended): an opt-in address sanitizer build. The default build is unchanged. The
+# option instruments the C++ targets listed below and labels their tests `asan`, so that one
+# command runs them in a separate tree:
+#   cmake -S . -B build-asan -DBUILD_APO=ON -DBUILD_TESTING=ON -DLIBRESPATIAL_ASAN=ON
+#   cmake --build build-asan --config Release
+#   ctest --test-dir build-asan -C Release -L asan --output-on-failure
+# Do not clear CMAKE_CXX_FLAGS: on MSVC that drops /EHsc (STATUS row 372). Per-target options are
+# used because this block is appended after the targets exist. The labelled tests get the
+# toolset's sanitizer runtime folder prepended to PATH, so no wrapper script is needed.
+option(LIBRESPATIAL_ASAN "Instrument the C++ targets with the address sanitizer (separate build tree)" OFF)
+if(LIBRESPATIAL_ASAN)
+  if(NOT MSVC)
+    message(FATAL_ERROR "LIBRESPATIAL_ASAN needs the MSVC toolchain")
+  endif()
+
+  set(OS_ASAN_COMPILE_TARGETS
+      oscore osapo_core osapo_core_test
+      osapo osapo_test MockChildApo
+      os_tests null_harness os_apo_smoke
+      os_chain_unit os_chain_host os_chain_edge os_hook_guard os_chain_spatial
+      os_m2_upmix os_m2_layout os_m2_binaural os_m2_limiter os_m2_chain os_m2_adapter
+      os_m2_procedural os_aggregation)
+  foreach(tgt IN LISTS OS_ASAN_COMPILE_TARGETS)
+    if(TARGET ${tgt})
+      target_compile_options(${tgt} PRIVATE /fsanitize=address /Zi)
+    endif()
+  endforeach()
+
+  set(OS_ASAN_LINK_TARGETS
+      osapo osapo_test MockChildApo
+      os_tests null_harness os_apo_smoke
+      os_chain_unit os_chain_host os_chain_edge os_hook_guard os_chain_spatial
+      os_m2_upmix os_m2_layout os_m2_binaural os_m2_limiter os_m2_chain os_m2_adapter
+      os_m2_procedural os_aggregation)
+  foreach(tgt IN LISTS OS_ASAN_LINK_TARGETS)
+    if(TARGET ${tgt})
+      target_link_options(${tgt} PRIVATE /DEBUG /INCREMENTAL:NO)
+    endif()
+  endforeach()
+
+  # os_null_harness is left out on purpose: it gates throughput, which instrumentation slows.
+  set(OS_ASAN_TESTS
+      os_unit
+      os_m2_upmix os_m2_layout os_m2_binaural os_m2_limiter os_m2_chain os_m2_adapter
+      os_m2_procedural)
+  if(BUILD_APO)
+    list(APPEND OS_ASAN_TESTS
+         os_chain_unit os_chain_host os_chain_edge os_chain_flags os_chain_inplace
+         os_apo_smoke os_hook_guard os_chain_spatial os_chain_spatial_fallback
+         os_chain_host_engaged os_chain_edge_engaged os_chain_flags_engaged
+         os_chain_inplace_engaged os_aggregation)
+  endif()
+  # The instrumented binaries load clang_rt.asan_dynamic-x86_64.dll, which ships next to cl.exe.
+  get_filename_component(OS_ASAN_RT_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  if(NOT EXISTS "${OS_ASAN_RT_DIR}/clang_rt.asan_dynamic-x86_64.dll")
+    message(FATAL_ERROR "LIBRESPATIAL_ASAN: no sanitizer runtime next to ${CMAKE_CXX_COMPILER}")
+  endif()
+  if(CMAKE_VERSION VERSION_LESS 3.22)
+    message(FATAL_ERROR "LIBRESPATIAL_ASAN needs CMake 3.22 or later (ENVIRONMENT_MODIFICATION)")
+  endif()
+  file(TO_NATIVE_PATH "${OS_ASAN_RT_DIR}" OS_ASAN_RT_DIR_NATIVE)
+  foreach(name IN LISTS OS_ASAN_TESTS)
+    if(TEST ${name})
+      set_tests_properties(${name} PROPERTIES
+                           LABELS "asan"
+                           ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${OS_ASAN_RT_DIR_NATIVE}")
+    endif()
+  endforeach()
 endif()
 
 

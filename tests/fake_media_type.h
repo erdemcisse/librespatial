@@ -38,6 +38,9 @@ public:
 
     void SetSubFormat(const GUID& subformat) { ext_.SubFormat = subformat; }
     void SetChannelMask(DWORD mask) { ext_.dwChannelMask = mask; }
+    // The reference count as the APO sees it. A format-support call must add exactly one reference
+    // when it accepts a format and none when it refuses one, and that is only observable here.
+    long Refs() const { return refs_.load(); }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (ppv == nullptr) return E_POINTER;

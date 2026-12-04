@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cwchar>
+#include <new>
 
 namespace {
 
@@ -21,6 +22,77 @@ void Check(bool ok, const char* what) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) ++g_failures;
 }
+
+// Stand-in for the controlling unknown the audio engine passes as pUnkOuter: the engine
+// activates an APO the way a COM aggregator does, so activation has to survive a non-null outer.
+class OuterStub final : public IUnknown {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refs_));
+    }
+    STDMETHODIMP_(ULONG) Release() override {
+        const long left = InterlockedDecrement(&refs_);
+        if (left == 0) delete this;
+        return static_cast<ULONG>(left);
+    }
+
+private:
+    volatile long refs_ = 1;
+};
+
+// Minimal IAudioMediaType so the format-negotiation contract can be exercised without the
+// audio engine: it hands back the WAVEFORMATEX it was built with and nothing else.
+class MediaTypeStub final : public IAudioMediaType {
+public:
+    explicit MediaTypeStub(WAVEFORMATEX* format) : format_(format) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioMediaType)) {
+            *ppv = static_cast<IAudioMediaType*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refs_));
+    }
+    STDMETHODIMP_(ULONG) Release() override {
+        const long left = InterlockedDecrement(&refs_);
+        if (left == 0) delete this;
+        return static_cast<ULONG>(left);
+    }
+    STDMETHODIMP IsCompressedFormat(BOOL* compressed) override {
+        if (compressed == nullptr) return E_POINTER;
+        *compressed = FALSE;
+        return S_OK;
+    }
+    STDMETHODIMP IsEqual(IAudioMediaType* other, DWORD* flags) override {
+        if (flags == nullptr) return E_POINTER;
+        *flags = (other == static_cast<IAudioMediaType*>(this)) ? 0 : 1;
+        return S_OK;
+    }
+    const WAVEFORMATEX* STDMETHODCALLTYPE GetAudioFormat() override { return format_; }
+    STDMETHODIMP GetUncompressedAudioFormat(UNCOMPRESSEDAUDIOFORMAT* format) override {
+        if (format == nullptr) return E_POINTER;
+        return E_NOTIMPL;
+    }
+
+private:
+    volatile long refs_ = 1;
+    WAVEFORMATEX* format_;
+};
 
 }  // namespace
 
@@ -67,6 +139,33 @@ int main(int argc, char** argv) {
         Check(SUCCEEDED(hr) && apo != nullptr, "CreateInstance(IID_IAudioProcessingObject)");
     }
     Check(apo != nullptr, "APO instance is not null");
+
+    // The engine creates the APO the way a COM aggregator does: CreateInstance(pUnkOuter,
+    // IID_IUnknown), then QueryInterface for the APO interfaces. The live run (apo.log, audiodg
+    // pid) showed exactly that call and the factory answering CLASS_E_NOAGGREGATION, which keeps
+    // the DLL out of the graph without any visible error.
+    if (factory) {
+        IUnknown* outer = new (std::nothrow) OuterStub();
+        IUnknown* aggregated = nullptr;
+        hr = factory->CreateInstance(outer, __uuidof(IUnknown), reinterpret_cast<void**>(&aggregated));
+        Check(SUCCEEDED(hr) && aggregated != nullptr,
+              "CreateInstance(pUnkOuter, IID_IUnknown) is accepted");
+        if (aggregated) {
+            IAudioProcessingObject* through_unknown = nullptr;
+            Check(SUCCEEDED(aggregated->QueryInterface(__uuidof(IAudioProcessingObject),
+                                                       reinterpret_cast<void**>(&through_unknown))) &&
+                      through_unknown != nullptr,
+                  "the instance created through an outer answers IAudioProcessingObject");
+            if (through_unknown) through_unknown->Release();
+            aggregated->Release();
+        }
+        IAudioProcessingObject* wrong_riid = nullptr;
+        hr = factory->CreateInstance(outer, __uuidof(IAudioProcessingObject),
+                                     reinterpret_cast<void**>(&wrong_riid));
+        Check(hr == CLASS_E_NOAGGREGATION && wrong_riid == nullptr,
+              "aggregation with a non-IUnknown riid is still refused");
+        outer->Release();
+    }
 
     if (apo) {
         IAudioProcessingObjectConfiguration* config = nullptr;
@@ -138,6 +237,30 @@ int main(int argc, char** argv) {
 
         Check(apo->IsInputFormatSupported(nullptr, nullptr, nullptr) == APOERR_FORMAT_NOT_SUPPORTED,
               "null format is rejected, not dereferenced");
+
+        // The documented answer for an accepted format is S_OK plus the requested format handed
+        // back in the out-parameter. The engine reads that pointer while it negotiates the graph,
+        // so a null there is a refusal the engine turns into a failed stream.
+        const GUID ieee_float_subtype = {0x00000003, 0x0000, 0x0010,
+                                         {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+        WAVEFORMATEXTENSIBLE negotiation_format = {};
+        negotiation_format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        negotiation_format.Format.nChannels = 2;
+        negotiation_format.Format.nSamplesPerSec = 48000;
+        negotiation_format.Format.wBitsPerSample = 32;
+        negotiation_format.Format.nBlockAlign = 8;
+        negotiation_format.Format.nAvgBytesPerSec = 384000;
+        negotiation_format.Format.cbSize =
+            static_cast<WORD>(sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
+        negotiation_format.Samples.wValidBitsPerSample = 32;
+        negotiation_format.dwChannelMask = 0x3;
+        negotiation_format.SubFormat = ieee_float_subtype;
+        MediaTypeStub offered(&negotiation_format.Format);
+        IAudioMediaType* negotiated = nullptr;
+        const HRESULT format_hr = apo->IsInputFormatSupported(nullptr, &offered, &negotiated);
+        Check(format_hr == S_OK && negotiated != nullptr,
+              "IsInputFormatSupported hands the accepted format back, not a null pointer");
+        if (negotiated != nullptr) negotiated->Release();
         Check(SUCCEEDED(apo->Reset()), "Reset");
 
         if (rt) rt->Release();

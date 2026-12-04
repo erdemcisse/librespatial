@@ -7,9 +7,16 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 #include "os/biquad.h"
 #include "os/convolution.h"
@@ -270,6 +277,77 @@ void test_oshr() {
     std::remove(path.c_str());
 }
 
+// Windows reads a narrow path passed to std::fopen in the ANSI code page, so a UTF-8 path only
+// reaches the intended file when the implementation widens it first. The directory below holds
+// two characters that the ANSI code page cannot represent.
+#if defined(_WIN32)
+std::wstring WideFromUtf8Test(const std::string& text) {
+    if (text.empty()) return std::wstring();
+    const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
+                                          static_cast<int>(text.size()), nullptr, 0);
+    if (chars <= 0) return std::wstring();
+    std::wstring wide(static_cast<size_t>(chars), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), static_cast<int>(text.size()),
+                        wide.data(), chars);
+    return wide;
+}
+#endif
+
+void test_oshr_utf8_path() {
+    // U+4E2D U+6587, UTF-8 E4 B8 AD E6 96 87.
+    const std::string dir_name = "oshr-utf8-\xE4\xB8\xAD\xE6\x96\x87";
+    const std::string path_utf8 = dir_name + "/roundtrip.oshr";
+#if defined(_WIN32)
+    const std::filesystem::path dir_path(WideFromUtf8Test(dir_name));
+#else
+    const std::filesystem::path dir_path(dir_name);
+#endif
+    std::error_code ec;
+    std::filesystem::remove_all(dir_path, ec);
+    ec.clear();
+    const bool made = std::filesystem::create_directories(dir_path, ec);
+    check_true(made, "oshr utf8: create the non-ASCII directory", ec ? ec.message().c_str() : "");
+
+    os::OshrSet set;
+    set.sample_rate = 48000;
+    set.ir_len = 64;
+    set.metadata_json = R"({"name":"synthetic","licence":"Apache-2.0","author":"test"})";
+    for (int p = 0; p < 3; ++p) {
+        os::OshrPosition pos;
+        pos.azimuth_deg = float(p * 30 - 30);
+        pos.elevation_deg = 0.0f;
+        pos.hrirs.resize(2 * 64);
+        for (size_t i = 0; i < pos.hrirs.size(); ++i) pos.hrirs[i] = float(std::sin(0.1 * double(i + p)));
+        set.positions.push_back(std::move(pos));
+    }
+
+    std::string err;
+    const bool wrote = os::write_oshr(path_utf8, set, &err);
+    check_true(wrote, "oshr utf8: write under a non-ASCII directory", wrote ? "ok" : err.c_str());
+
+    os::OshrSet read_back;
+    const bool read = os::read_oshr(path_utf8, &read_back, &err);
+    check_true(read, "oshr utf8: read it back", read ? "ok" : err.c_str());
+
+    if (read) {
+        check_true(read_back.sample_rate == 48000 && read_back.ir_len == 64 &&
+                       read_back.positions.size() == 3,
+                   "oshr utf8: header fields restored", "");
+        check_true(read_back.metadata_json == set.metadata_json, "oshr utf8: metadata restored", "");
+        bool same = read_back.positions.size() == set.positions.size();
+        for (size_t p = 0; p < set.positions.size() && same; ++p) {
+            same = read_back.positions[p].hrirs.size() == set.positions[p].hrirs.size();
+            for (size_t i = 0; i < set.positions[p].hrirs.size() && same; ++i) {
+                same = read_back.positions[p].hrirs[i] == set.positions[p].hrirs[i];
+            }
+        }
+        check_true(same, "oshr utf8: payload is bit-exact", "");
+    }
+
+    std::filesystem::remove_all(dir_path, ec);
+    check_true(!std::filesystem::exists(dir_path), "oshr utf8: cleanup", ec ? ec.message().c_str() : "");
+}
+
 void test_onset() {
     constexpr size_t kCh = 2, kLen = 128;
     std::vector<float> ir(kCh * kLen, 0.0f);
@@ -313,6 +391,7 @@ int main(int argc, char** argv) {
     test_convolution();
     test_convolution_latency();
     test_oshr();
+    test_oshr_utf8_path();
     test_onset();
     std::printf("== %d checks, %d failed ==\n", g_checks, g_failures);
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

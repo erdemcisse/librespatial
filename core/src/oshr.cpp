@@ -8,6 +8,12 @@
 #include <cstring>
 #include <vector>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 namespace os {
 namespace {
 
@@ -39,8 +45,35 @@ bool get(const std::vector<u8>& buf, usize& off, T* out) {
     return true;
 }
 
+// Paths are UTF-8 in this library's API on every platform. The Windows C runtime reads a
+// narrow path in the ANSI code page, so a directory with characters outside that page only
+// opens when the path is widened first; this is the one place that decision lives.
+#if defined(_WIN32)
+std::wstring widen_utf8(const std::string& text) {
+    if (text.empty()) return std::wstring();
+    const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(),
+                                          static_cast<int>(text.size()), nullptr, 0);
+    if (chars <= 0) return std::wstring();
+    std::wstring wide(static_cast<std::size_t>(chars), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), static_cast<int>(text.size()),
+                        wide.data(), chars);
+    return wide;
+}
+#endif
+
+std::FILE* open_utf8(const std::string& path, const char* mode) {
+#if defined(_WIN32)
+    const std::wstring wide_path = widen_utf8(path);
+    const std::wstring wide_mode = widen_utf8(mode);
+    if (wide_path.empty() || wide_mode.empty()) return nullptr;
+    return _wfopen(wide_path.c_str(), wide_mode.c_str());
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
+}
+
 bool read_file(const std::string& path, std::vector<u8>* out) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::FILE* f = open_utf8(path, "rb");
     if (f == nullptr) return false;
     std::fseek(f, 0, SEEK_END);
     const long len = std::ftell(f);
@@ -123,7 +156,7 @@ bool write_oshr(const std::string& path, const OshrSet& set, std::string* error)
     file.insert(file.end(), payload.begin(), payload.end());
     file.insert(file.end(), set.metadata_json.begin(), set.metadata_json.end());
 
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = open_utf8(path, "wb");
     if (f == nullptr) return fail("oshr: cannot open for writing");
     const usize written = std::fwrite(file.data(), 1, file.size(), f);
     std::fclose(f);

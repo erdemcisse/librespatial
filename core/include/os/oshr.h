@@ -43,6 +43,8 @@ struct OshrSet {
     usize frames() const { return positions.size(); }
 };
 
+// `path` is UTF-8 on every platform. On Windows the implementation widens it to UTF-16 and
+// opens the file with the wide runtime call, so a directory outside the ANSI code page works.
 bool write_oshr(const std::string& path, const OshrSet& set, std::string* error);
 bool read_oshr(const std::string& path, OshrSet* out, std::string* error);
 

@@ -405,6 +405,18 @@ bool RunFallback(const std::wstring& apo_path, const std::wstring& log_path) {
     Check(after_failed.frames_ok && AnyNonZero(after_failed),
           "relock: the refused lock leaves the running configuration working");
 
+    // R4 through the other door: a block larger than the capacity sized at lock time makes the
+    // stage step out (the memmove still runs, so the samples pass through untouched), and the
+    // block that follows must start from silence rather than replay what the chain held.
+    const RunResult oversized = Run(host.rt, PseudoRandom(2049 * 8), 8);
+    Check(oversized.frames_ok, "oversized: a 2049-frame block keeps its frame count");
+    Check(oversized.bit_exact, "oversized: the local stage is skipped and the block passes through");
+    const RunResult after_oversized = Run(host.rt, Dc(128, 8, 0.25f), 8);
+    Check(after_oversized.frames_ok && after_oversized.all_zero,
+          "oversized: the first block after it is silence (R4)");
+    const RunResult after_silence = Run(host.rt, Dc(128, 8, 0.25f), 8);
+    Check(AnyNonZero(after_silence), "oversized: the stage runs again on the following block");
+
     // Bypass: bit-exact pass-through on content that is not a constant, at a block size that is
     // not the chain's block.
     host.Bypass(true);

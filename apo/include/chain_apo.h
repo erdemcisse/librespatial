@@ -122,6 +122,32 @@ public:
     // Windows 11 effects UI reads. This APO ships no effect packages, so the list is empty.
     STDMETHODIMP GetEffectsList(LPGUID* effects, UINT* count, HANDLE event) override;
 
+    // How many ChainApo objects this module still holds. DllCanUnloadNow answers from it, so a
+    // released APO cannot be kept alive by the factory object alone.
+    static long LiveInstances();
+
+    // Aggregation, both halves of the COM contract. audiodg passes an outer IUnknown and expects
+    // this object to be a proper inner: while `outer_` is set, every AddRef/Release on the
+    // interfaces below goes to the outer, and QueryInterface(IUnknown) hands the outer back.
+    // The nested class is the separate, non-delegating IUnknown the outer holds: it never
+    // forwards, it counts this instance alone, and it is the only pointer CreateInstance may
+    // return when riid is IID_IUnknown. One shared count breaks this: the outer frees itself
+    // while the engine still holds interfaces of ours, and the next call reads freed memory.
+    class NonDelegatingUnknown final : public IUnknown {
+    public:
+        explicit NonDelegatingUnknown(ChainApo* owner) noexcept : owner_(owner) {}
+        STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
+        STDMETHODIMP_(ULONG) AddRef() override;
+        STDMETHODIMP_(ULONG) Release() override;
+
+    private:
+        ChainApo* owner_;
+    };
+
+    // The two calls DllGetClassObject's CreateInstance makes on a fresh object.
+    void SetOuter(IUnknown* outer) noexcept { outer_ = outer; }
+    IUnknown* NonDelegating() noexcept { return &non_delegating_; }
+
 #ifdef LIBRESPATIAL_TEST_HOOKS
     // Test DLL only (osapo_test). The shipped DLL is built without the macro, so no
     // environment variable and no export can reach the RT path in a real install (R46).
@@ -131,6 +157,11 @@ public:
 #endif
 
 private:
+    // The count the trace lines print: this object's own, plus which object it belongs to. When
+    // aggregated the interface count lives on the outer, so the lines say so instead of printing
+    // a number that no longer means anything.
+    long Refs() const;
+
     void FailOver() noexcept;
 
     // Child (displaced effect) lifecycle. Initialize creates and initialises it; LockForProcess
@@ -170,11 +201,20 @@ private:
     std::atomic<HNSTIME> stage_latency_{kStageLatency};
     std::atomic<bool> bypass_requested_{false};
     std::atomic<unsigned long> process_blocks_{0};
+    // Frames conversions, counted for the same reason as the blocks: the RT thread never logs,
+    // and UnlockForProcess reports both so a live check sees the whole call pattern.
+    std::atomic<unsigned long> calc_in_calls_{0};
+    std::atomic<unsigned long> calc_out_calls_{0};
     std::wstring config_path_;
     unsigned long long config_stamp_ = 0;
     std::atomic<bool> watcher_stop_{false};
     std::thread watcher_;
+    // refs_ counts this instance alone: its own references while standalone, and the outer's
+    // control reference on the non-delegating IUnknown while aggregated. It is never touched by
+    // an interface AddRef/Release once outer_ is set - those go to the outer.
     std::atomic<long> refs_{1};
+    IUnknown* outer_ = nullptr;  // the engine's object, borrowed: it owns its own reference
+    NonDelegatingUnknown non_delegating_{this};
     bool locked_ = false;
 };
 
