@@ -372,6 +372,7 @@ has not been pushed.
 | 244 | same command after the test fix | 0 | `installer check: all checks passed (226 checks)` (221 before) | 2026-12-04 |
 | 245 | mutation: the `Repair-DesktopModulePath` call removed from `Install.ps1` in place, the check run, the bytes restored (SHA-256 compared) | 1 | `FAIL the installer repairs the module path before any action`, `1 failure(s)`; restored identical: True | 2026-12-04 |
 | 246 | `ctest --test-dir build-apo -C Release`; `python tests/release_check.py`; both gates | 0 / 0 / 0 / 0 | `100% tests passed out of 10`; 22 checks; `clean (104 file(s) considered)` / `104 files scanned, 0 finding(s)` | 2026-12-04 |
+| 247 | `gh run watch 47355976107 --exit-status` (CI on 5219894) | 0 | `conclusion: success`, all four jobs; the updater job printed `installer check: all checks passed (226 checks)` on the runner | 2026-12-04 |
 
 ## The task in progress
 
@@ -492,6 +493,7 @@ each package are in audit section 5.
 | WP9 | APO review fixes: A24, A17, R46, A15 (`apo/`, `tests/`, `CMakeLists.txt`) | governance-lead, 2026-12-04 | **done offline 2026-12-04** - A24, A17, R46, A15 fixed test-first (rows 95-135); D-WP9-1 (the smoke test wrote the live log after R46 removed the hook) fixed with `tests/live_log_check.py` + a `ProgramData` override (rows 153-161); clean rebuild 0 warnings, ctest 10/10, gates clean (101 files at close); **acceptance review: pass** |
 | WP10 | installer + MSI criticals: I1-I9, U1, U2 (`installer/`, `tests/installer_check.ps1`) | governance-lead, 2026-12-04 | **done offline 2026-12-04** - I1-I9, U1, U2 fixed test-first (rows 136-177); review found two MSI build blockers, a guard rollback defect and two unrequired build inputs, all fixed with executed checks (rows 194-201); installer check **221 checks**, gates clean (104 files at the re-check), MSI **217088 bytes**, `wix msi validate` exit 0; **acceptance review: pass** |
 | WP11 | release + updater: U3, U5, U6, tag injection (`.github/workflows/`, `app/`, `tools/sbom.py`) | governance-lead, 2026-12-04 | **done offline 2026-12-04** - U3, U5, U6 and the tag injection fixed test-first (rows 182-193): `tests/release_check.py` 22 checks, updater self-test **52/52**, tray **55/55**, installer **221 checks**, ctest 10/10, gates clean 104 files; U4 is open owner question D9; F-WP11-1 (the stage step looked for the tag name while `build.ps1` writes the encoded name) fixed test-first (rows 213-219); **acceptance review: pass** |
+| WP12 | M2 binaural engine in `core/`, offline: layout detect from mask/count, 2.0 -> virtual 7.1 upmix, partitioned overlap-save binaural renderer, true-peak limiter, one processing chain with a bit-exact bypass (`core/`, `tests/` new C++ tests, `CMakeLists.txt` append, `tools/hrtf-convert.py`) | captain + executor, 2026-12-04 | **in progress 2026-12-04** - test-first plan approved; baseline proof is row 240 |
 | LIVE | the machine (elevation, registry, `audiosrv`) | - | free; machine at baseline (row 37) |
 
 ### Defects fixed in the 2026-12-04 plan review (all offline-verified, none yet live)
