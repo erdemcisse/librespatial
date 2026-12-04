@@ -837,6 +837,143 @@ $env:PSModulePath = $savedModulePath
 Expect 'the stand-in breaks Get-Acl without the repair (control)' ($controlOutput -like 'acl failed:*already present*') 'True'
 Expect 'Get-Acl works after the repair with a PowerShell 7 module path' $repairedOutput 'acl ok'
 
+# 13 slot value type: PKEY_FX_StreamEffectClsid (,5 ,6 ,7) holds one CLSID, and only the
+# composite keys (,13 ,14 ,15) are multi-strings; our APO chains the displaced effect itself, so
+# the slot holds our CLSID alone, as REG_SZ. Restore and undo return the value's original type,
+# and remove a slot value that was absent before (WP7 live run 2026-12-04).
+$typeRoot = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+$typeFxKey = Join-Path $typeRoot 'FxProperties'
+New-Item -Path $typeFxKey -Force | Out-Null
+$sfxName = Get-SlotValueName -SlotName 'SFX'
+$ours = '{7F3C1A52-9B21-4A11-8E5E-2C44911D6AE0}'
+$theirs = '{11111111-2222-3333-4444-555555555555}'
+New-ItemProperty -Path $typeFxKey -Name $sfxName -PropertyType String -Value $theirs -Force | Out-Null
+$typeError = ''
+$kindBefore = ''
+try {
+    $kindBefore = Get-SlotValueKind -FxKey $typeFxKey -Name $sfxName
+    Write-SlotValue -FxKey $typeFxKey -Name $sfxName -Clsid $ours
+} catch { $typeError = $_.Exception.Message }
+Expect 'slot type helpers exist and run' $typeError ''
+Expect 'the kind of a REG_SZ slot is read before the write' $kindBefore 'String'
+$typeRaw = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($typeFxKey.Substring(6))
+$kindAfter = ''
+$valueAfter = ''
+if ($null -ne $typeRaw) {
+    if ($null -ne $typeRaw.GetValue($sfxName)) { $kindAfter = [string]$typeRaw.GetValueKind($sfxName); $valueAfter = [string]$typeRaw.GetValue($sfxName) }
+    $typeRaw.Close()
+}
+Expect 'apply writes the SFX slot as REG_SZ' $kindAfter 'String'
+Expect 'apply writes our CLSID alone, not a list with the displaced one' $valueAfter $ours
+$applyText = (Get-Command Invoke-Apply).Definition
+Expect 'apply never writes the displaced CLSID into the slot' ($applyText.Contains('$newValues + $displaced')) 'False'
+Expect 'apply writes the slot through Write-SlotValue' ($applyText.Contains('Write-SlotValue -FxKey $fxKey -Name $valueName -Clsid $ClsidArg')) 'True'
+Expect 'apply journals the original kind' ($applyText.Contains("Kind = 'slot'; Path = `$fxKey; Name = `$valueName; Values = `$originalValues; ValueKind = `$originalKind")) 'True'
+$restoreError = ''
+try { Restore-SlotValue -FxKey $typeFxKey -Name $sfxName -Values @($theirs) -ValueKind 'String' } catch { $restoreError = $_.Exception.Message }
+Expect 'restore of a REG_SZ slot runs' $restoreError ''
+$typeRaw = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($typeFxKey.Substring(6))
+$kindRestored = ''
+$valueRestored = ''
+if ($null -ne $typeRaw) {
+    if ($null -ne $typeRaw.GetValue($sfxName)) { $kindRestored = [string]$typeRaw.GetValueKind($sfxName); $valueRestored = [string]$typeRaw.GetValue($sfxName) }
+    $typeRaw.Close()
+}
+Expect 'restore returns the REG_SZ type' $kindRestored 'String'
+Expect 'restore returns the displaced CLSID' $valueRestored $theirs
+$absentError = ''
+$kindAbsent = ''
+try {
+    Restore-SlotValue -FxKey $typeFxKey -Name $sfxName -Values @() -ValueKind 'Absent'
+    $kindAbsent = Get-SlotValueKind -FxKey $typeFxKey -Name $sfxName
+} catch { $absentError = $_.Exception.Message }
+Expect 'restore of a slot that was absent runs' $absentError ''
+Expect 'a slot that was absent before is absent after' $kindAbsent 'Absent'
+Remove-Item -Path $typeRoot -Recurse -Force -ErrorAction SilentlyContinue
+$undoText = (Get-Command Undo-Journal).Definition
+Expect 'undo returns the slot through Restore-SlotValue' ($undoText.Contains('Restore-SlotValue -FxKey $step.Path -Name $step.Name -Values $step.Values -ValueKind $step.ValueKind')) 'True'
+$restoreText = (Get-Command Invoke-RestoreOne).Definition
+Expect 'restore from the export removes a slot the export does not hold' ($restoreText.Contains("Restore-SlotValue -FxKey `$parsed.fxKey -Name (Get-SlotValueName -SlotName `$slotName) -Values @() -ValueKind 'Absent'")) 'True'
+Expect 'restore rethrows an unregister failure while the CLSID is still registered' ($restoreText.Contains("if (Test-Path -LiteralPath ('Registry::HKEY_CLASSES_ROOT\CLSID\' + `$Clsid)) { throw }")) 'True'
+# the same path form must find a CLSID that is always registered (the system's own COM class)
+Expect 'the CLSID path form resolves a registered class' (Test-Path -LiteralPath ('Registry::HKEY_CLASSES_ROOT\CLSID\' + '{00000303-0000-0000-C000-000000000046}')) 'True'
+
+# 10 the install has to let LOCAL SERVICE read the apo folder, and both rollback paths have to put
+# the previous ACL back byte for byte: audiodg runs as LOCAL SERVICE and cannot load a DLL it may
+# not read (offline review of the live crash, 2026-12-04).
+$z1ApplyText = (Get-Command Invoke-Apply).Definition
+Expect 'apply journals the apo folder ACL before it changes it' ($z1ApplyText.Contains("Kind = 'acl'")) 'True'
+Expect 'apply grants the apo folder to LOCAL SERVICE by SID' ($z1ApplyText.Contains('Grant-ServiceFolderRead -Path $ApoDir')) 'True'
+$z1GrantText = (Get-Command Grant-ServiceFolderRead).Definition
+Expect 'the apo grant names LOCAL SERVICE by SID' ($z1GrantText.Contains('$LocalServiceSid')) 'True'
+Expect 'the apo grant is read and execute, inherited by files and folders' (($z1GrantText.Contains("'ReadAndExecute'")) -and ($z1GrantText.Contains("'ContainerInherit,ObjectInherit'"))) 'True'
+$z1UndoText = (Get-Command Undo-Journal).Definition
+Expect 'a rolled-back apply puts the apo ACL back' (($z1UndoText.Contains("'acl'")) -and ($z1UndoText.Contains('Set-FolderAclSddl'))) 'True'
+$z1RestoreText = (Get-Command Invoke-RestoreOne).Definition
+Expect 'restore puts the recorded apo ACL back' ($z1RestoreText.Contains('apo-acl.sddl')) 'True'
+$z1StateText = (Get-Command Save-Backup).Definition
+Expect 'the backup records whether the product key existed' ($z1StateText.Contains('productKeyPresent')) 'True'
+Expect 'apply journals the product key before it creates it' ($z1ApplyText.Contains("Kind = 'productkey'")) 'True'
+Expect 'rollback deletes the product key only when the install created it' (($z1UndoText.Contains("'productkey'")) -and ($z1UndoText.Contains('Remove-ProductKey'))) 'True'
+$z1RestoreAllText = (Get-Command Invoke-RestoreAll).Definition
+Expect 'restore decides the product key from the recorded state' (($z1RestoreAllText.Contains('productKeyPresent')) -and ($z1RestoreAllText.Contains('Remove-ProductKey'))) 'True'
+
+$z1Dir = Join-Path $sandboxRoot 'apo-acl-probe'
+[void][System.IO.Directory]::CreateDirectory($z1Dir)
+$z1Before = Get-FolderAclSddl -Path $z1Dir
+$z1Err = ''
+$z1Granted = 'no'
+try {
+    Grant-ServiceFolderRead -Path $z1Dir
+    $z1Acl = Get-Acl -LiteralPath $z1Dir
+    foreach ($z1Rule in $z1Acl.Access) {
+        $z1Ref = [string]$z1Rule.IdentityReference.Value
+        if ($z1Ref -notmatch '^S-1-') {
+            try { $z1Ref = ([System.Security.Principal.NTAccount]$z1Ref).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { }
+        }
+        if ($z1Ref -eq $LocalServiceSid) {
+            $z1Rights = [string]$z1Rule.FileSystemRights
+            $z1Inherit = [string]$z1Rule.InheritanceFlags
+            if (($z1Rights.Contains('ReadAndExecute')) -and ($z1Inherit.Contains('ContainerInherit'))) { $z1Granted = 'yes' }
+        }
+    }
+} catch { $z1Err = $_.Exception.Message }
+Expect 'the apo grant runs on a folder' $z1Err ''
+Expect 'the apo grant is one inheriting LOCAL SERVICE read-and-execute ACE' $z1Granted 'yes'
+$z1RestoreErr = ''
+try { Set-FolderAclSddl -Path $z1Dir -Sddl $z1Before } catch { $z1RestoreErr = $_.Exception.Message }
+Expect 'the apo ACL restore runs' $z1RestoreErr ''
+Expect 'the apo ACL restore is byte for byte the recorded SDDL' (Get-FolderAclSddl -Path $z1Dir) $z1Before
+
+# functional: rollback keeps a product key it did not create, and deletes one it did
+$z2Calls = New-Object System.Collections.ArrayList
+function Remove-ProductKey { param([string]$Path) [void]$z2Calls.Add([string]$Path); return 'deleted' }
+$z2Product = 'HKCU:\Software\LibreSpatialTest-' + [guid]::NewGuid().ToString('N')
+[void](New-Item -Path $z2Product -Force)
+$z2SavedProduct = $ProductKey
+$ProductKey = $z2Product
+$z2Err = ''
+$z2KeepCount = -1
+$z2StillThere = 'missing'
+$z2DeleteCount = -1
+try {
+    $z2KeepJournal = New-Object System.Collections.ArrayList
+    [void]$z2KeepJournal.Add(@{ Kind = 'productkey'; Value = 'present' })
+    Undo-Journal -Journal $z2KeepJournal
+    $z2KeepCount = $z2Calls.Count
+    $z2StillThere = [string](Test-Path -LiteralPath $z2Product)
+    $z2DeleteJournal = New-Object System.Collections.ArrayList
+    [void]$z2DeleteJournal.Add(@{ Kind = 'productkey'; Value = 'absent' })
+    Undo-Journal -Journal $z2DeleteJournal
+    $z2DeleteCount = $z2Calls.Count - $z2KeepCount
+} catch { $z2Err = $_.Exception.Message }
+$ProductKey = $z2SavedProduct
+Expect 'rollback runs on both product key cases' $z2Err ''
+Expect 'rollback keeps a product key it did not create' $z2KeepCount 0
+Expect 'a product key that existed stays after rollback' $z2StillThere 'True'
+Expect 'rollback deletes a product key the install created' $z2DeleteCount 1
+Remove-Item -LiteralPath $z2Product -Recurse -Force -ErrorAction SilentlyContinue
+
 Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures -gt 0) {
     Write-Host ('installer check: ' + $script:Failures + ' failure(s)')

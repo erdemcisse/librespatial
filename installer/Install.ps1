@@ -175,7 +175,10 @@ function Open-WriteKey {
     if ([string]::IsNullOrWhiteSpace($sub)) { throw ('not a registry key: ' + $Path) }
     $root = [Microsoft.Win32.Registry]::LocalMachine
     if (($Path -match '^HKCU:') -or ($Path -match '^HKEY_CURRENT_USER')) { $root = [Microsoft.Win32.Registry]::CurrentUser }
-    $writeKey = $root.OpenSubKey($sub, $true)
+    # FxProperties grants administrators SetValue and ReadKey only, so KEY_WRITE is refused even
+    # for an elevated administrator or for SYSTEM (docs/PLATFORM.md:55). The rights-limited open
+    # is the call that works there; it behaves the same on the keys this installer owns.
+    $writeKey = $root.OpenSubKey($sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::SetValue)
     if ($null -eq $writeKey) { throw ('cannot open for writing: ' + $Path) }
     return $writeKey
 }
@@ -208,6 +211,39 @@ function Set-MultiString {
     } finally {
         $key.Close()
     }
+}
+
+# PKEY_FX_StreamEffectClsid and its MFX/EFX siblings (,5 ,6 ,7) hold one CLSID as a string; only the
+# composite keys (,13 ,14 ,15) are multi-strings that list several effects. The APO runs the
+# displaced effect itself as its child (OriginalAPO record), so the slot holds our CLSID alone.
+function Get-SlotValueKind {
+    param([string]$FxKey, [string]$Name)
+    if (-not (Test-Path -LiteralPath $FxKey)) { return 'Absent' }
+    $key = Get-Item -LiteralPath $FxKey
+    if ($null -eq $key.GetValue($Name)) { return 'Absent' }
+    return [string]$key.GetValueKind($Name)
+}
+
+function Write-SlotValue {
+    param([string]$FxKey, [string]$Name, [string]$Clsid)
+    Set-StringValue -Path $FxKey -Name $Name -Value $Clsid
+}
+
+# Puts a slot back as it was: its values in the recorded type, or no value at all when it was
+# absent. An unknown type keeps the earlier behaviour (multi-string).
+function Restore-SlotValue {
+    param([string]$FxKey, [string]$Name, [string[]]$Values, [string]$ValueKind)
+    $list = @($Values | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if (($ValueKind -eq 'Absent') -or ($list.Count -eq 0)) {
+        if ((Get-SlotValueKind -FxKey $FxKey -Name $Name) -eq 'Absent') { return }
+        if (-not (Remove-Value -Path $FxKey -Name $Name)) { throw ('cannot remove slot value ' + $Name + ' under ' + $FxKey) }
+        return
+    }
+    if ($ValueKind -eq 'String') {
+        Set-StringValue -Path $FxKey -Name $Name -Value ([string]$list[0])
+        return
+    }
+    Set-MultiString -Path $FxKey -Name $Name -Values $list
 }
 
 function Remove-Value {
@@ -305,6 +341,59 @@ function Set-PrivateFolderAcl {
     param([string]$Path)
     Set-FolderAcl -Path $Path -Spec (Get-BackupAclSpec)
 }
+
+# The installed DLL sits in the apo folder and audiodg, which runs as LOCAL SERVICE, has to open
+# it before it can host the effect. The grant is additive: whatever the folder held before is
+# journalled as an SDDL string and put back byte for byte by rollback and by restore.
+function Get-FolderAclSddl {
+    param([string]$Path)
+    if (-not [System.IO.Directory]::Exists($Path)) { return '' }
+    $acl = Get-Acl -LiteralPath $Path
+    return $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+}
+
+function Set-FolderAclSddl {
+    param([string]$Path, [string]$Sddl)
+    if ([string]::IsNullOrWhiteSpace($Sddl)) { return }
+    if (-not [System.IO.Directory]::Exists($Path)) { [void][System.IO.Directory]::CreateDirectory($Path) }
+    # Set-Acl merges inherited entries and rewrites the auto-inherited flag, and
+    # SetNamedSecurityInfo marks the written DACL auto-inherited, so neither gives back the
+    # recorded descriptor. SetFileSecurity writes the descriptor as recorded; measured on this
+    # machine: the SDDL comes back byte for byte.
+    if (-not ('LibreSpatial.AclRestore' -as [type])) {
+        Add-Type -Namespace LibreSpatial -Name AclRestore -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out System.IntPtr descriptor, out uint size);
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool SetFileSecurityW(string name, uint info, System.IntPtr descriptor);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern System.IntPtr LocalFree(System.IntPtr handle);
+'@
+    }
+    $descriptor = [System.IntPtr]::Zero
+    $size = [uint32]0
+    if (-not [LibreSpatial.AclRestore]::ConvertStringSecurityDescriptorToSecurityDescriptorW($Sddl, 1, [ref]$descriptor, [ref]$size)) {
+        throw ('the recorded ACL is not a valid security descriptor: ' + $Sddl)
+    }
+    try {
+        # DACL_SECURITY_INFORMATION (4): the install never changes owner, group or the SACL.
+        if (-not [LibreSpatial.AclRestore]::SetFileSecurityW($Path, 4, $descriptor)) {
+            throw ('restoring the recorded ACL failed with win32 error ' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+    } finally {
+        if ($descriptor -ne [System.IntPtr]::Zero) { [void][LibreSpatial.AclRestore]::LocalFree($descriptor) }
+    }
+}
+
+function Grant-ServiceFolderRead {
+    param([string]$Path)
+    if (-not [System.IO.Directory]::Exists($Path)) { [void][System.IO.Directory]::CreateDirectory($Path) }
+    $sid = New-Object System.Security.Principal.SecurityIdentifier($LocalServiceSid)
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
 function Assert-AdminFolderOwner {
     param([string]$Path, [string]$OwnerSid = '')
     $ownerText = $OwnerSid
@@ -353,7 +442,7 @@ function New-BackupPath {
 }
 
 function Save-Backup {
-    param([string]$Root, [string]$DeviceKey, [string]$FxKey, [string]$SlotName, $SlotValues, [bool]$ModePresent = $true)
+    param([string]$Root, [string]$DeviceKey, [string]$FxKey, [string]$SlotName, $SlotValues, [bool]$ModePresent = $true, [bool]$ProductKeyPresent = $true)
     $path = New-BackupPath -Root $Root -DeviceKey $DeviceKey
     if ([System.IO.Directory]::Exists($path)) { throw ('backup folder already exists: ' + $path) }
     [void][System.IO.Directory]::CreateDirectory($path)
@@ -375,6 +464,9 @@ function Save-Backup {
         fxKey = $FxKey
         slot = $SlotName
         modePresent = $ModePresent
+        # Restore may only delete the product key when the install created it; the backup is the
+        # only record that survives the install.
+        productKeyPresent = $ProductKeyPresent
         values = $values
     }
     $stateFile = Join-Path -Path $path -ChildPath 'state.json'
@@ -963,7 +1055,7 @@ function Undo-Journal {
         try {
             switch ($step.Kind) {
                 'slot' {
-                    Set-MultiString -Path $step.Path -Name $step.Name -Values $step.Values
+                    Restore-SlotValue -FxKey $step.Path -Name $step.Name -Values $step.Values -ValueKind $step.ValueKind
                 }
                 'value' {
                     if ([string]::IsNullOrEmpty($step.Value)) {
@@ -983,12 +1075,26 @@ function Undo-Journal {
                 'mode' {
                     [void](Remove-Value -Path $step.Path -Name $step.Name)
                 }
+                'acl' {
+                    Set-FolderAclSddl -Path $step.Path -Sddl ([string]$step.Sddl)
+                }
             }
         } catch {
             Write-Host ('rollback step failed: ' + $_.Exception.Message)
         }
     }
-    $keyState = Remove-ProductKey -Path $ProductKey
+    # The journal records whether the key was there before Apply: deleting a key the install did
+    # not create would throw away another install record (offline review 2026-12-04).
+    $keyCreated = $true
+    for ($index = 0; $index -lt $Journal.Count; $index++) {
+        $entry = $Journal[$index]
+        if ([string]$entry.Kind -eq 'productkey') { $keyCreated = ([string]$entry.Value -eq 'absent') }
+    }
+    if ($keyCreated) {
+        $keyState = Remove-ProductKey -Path $ProductKey
+    } else {
+        $keyState = 'kept (it existed before the install)'
+    }
     Write-Host ('rollback: install record key ' + $keyState)
 }
 
@@ -1074,6 +1180,41 @@ function Read-RegBackup {
         if ($raw.ContainsKey($valueName)) { $result[$name] = @($raw[$valueName]) }
     }
     return $result
+}
+
+function Read-RegBackupKind {
+    param([string]$Path)
+    $kinds = @{}
+    foreach ($slotName in $SlotIndex.Keys) { $kinds[$slotName] = 'MultiString' }
+    if (-not (Test-Path -LiteralPath $Path)) { return $kinds }
+    $text = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::Unicode)
+    $lines = $text -split '\r?\n'
+    $joined = New-Object System.Collections.ArrayList
+    $pending = ''
+    foreach ($line in $lines) {
+        $current = [string]$line
+        if ($pending.Length -gt 0) {
+            $current = $pending + $current
+            $pending = ''
+        }
+        if ($current.EndsWith('\')) {
+            $pending = $current.Substring(0, $current.Length - 1)
+            continue
+        }
+        [void]$joined.Add($current)
+    }
+    if ($pending.Length -gt 0) { [void]$joined.Add($pending) }
+    foreach ($slotName in $SlotIndex.Keys) {
+        $prefix = '"' + (Get-SlotValueName -SlotName $slotName) + '"='
+        foreach ($line in $joined) {
+            $trimmed = ([string]$line).Trim()
+            if (-not $trimmed.StartsWith($prefix)) { continue }
+            $data = $trimmed.Substring($prefix.Length)
+            if ($data -match '^hex\(7\):') { $kinds[$slotName] = 'MultiString' } else { $kinds[$slotName] = 'String' }
+            break
+        }
+    }
+    return $kinds
 }
 
 function Invoke-Probe {
@@ -1252,6 +1393,9 @@ function Invoke-Apply {
     }
 
     $journal = New-Object System.Collections.ArrayList
+    # Measured before the first write: rollback may only delete the product key when the install
+    # created it, and the backup has to carry the same fact for Restore.
+    $productKeyExisted = Test-Path -LiteralPath $ProductKey
     $backupPath = ''
     $dllName = ''
     try {
@@ -1259,24 +1403,34 @@ function Invoke-Apply {
         # installed DLL and the records must not sit under an ACL a standard user inherits
         # (review I3).
         Initialize-ProductFolders -Root $ProgramDataRoot -Backup $backupRoot -Apo $ApoDir
-        $backupPath = Save-Backup -Root $backupRoot -DeviceKey $deviceKey -FxKey $fxKey -SlotName $chosen -SlotValues $slots -ModePresent $modePresent
+        $backupPath = Save-Backup -Root $backupRoot -DeviceKey $deviceKey -FxKey $fxKey -SlotName $chosen -SlotValues $slots -ModePresent $modePresent -ProductKeyPresent $productKeyExisted
+        [void]$journal.Add(@{ Kind = 'productkey'; Value = ($(if ($productKeyExisted) { 'present' } else { 'absent' })) })
 
         $valueName = Get-SlotValueName -SlotName $chosen
         $originalValues = @()
         if ($null -ne $current) { $originalValues = @($current) }
-        [void]$journal.Add(@{ Kind = 'slot'; Path = $fxKey; Name = $valueName; Values = $originalValues })
+        $originalKind = Get-SlotValueKind -FxKey $fxKey -Name $valueName
+        [void]$journal.Add(@{ Kind = 'slot'; Path = $fxKey; Name = $valueName; Values = $originalValues; ValueKind = $originalKind })
+
+        # audiodg runs as LOCAL SERVICE and has to read the DLL it hosts. The previous ACL goes
+        # into the journal and into the backup folder, so rollback and restore both put it back.
+        $apoAclBefore = Get-FolderAclSddl -Path $ApoDir
+        [void]$journal.Add(@{ Kind = 'acl'; Path = $ApoDir; Sddl = $apoAclBefore })
+        [System.IO.File]::WriteAllText((Join-Path -Path $backupPath -ChildPath 'apo-acl.sddl'), $apoAclBefore, (New-Object System.Text.UTF8Encoding($false)))
+        Grant-ServiceFolderRead -Path $ApoDir
 
         $dllName = Register-ApoDll -Source $DllPathArg -InstallDir $ApoDir
         [void]$journal.Add(@{ Kind = 'dll'; InstallDir = $ApoDir; DllName = $dllName })
 
-        $newValues = @($ClsidArg)
-        if (-not [string]::IsNullOrWhiteSpace($displaced)) { $newValues = $newValues + $displaced }
-        Set-MultiString -Path $fxKey -Name $valueName -Values $newValues
+        Write-SlotValue -FxKey $fxKey -Name $valueName -Clsid $ClsidArg
         if (-not $modePresent) {
             Set-MultiString -Path $fxKey -Name $modeName -Values @($ModeSetValue)
             [void]$journal.Add(@{ Kind = 'mode'; Path = $fxKey; Name = $modeName })
         }
 
+        # Nothing else creates the product key (the MSI only reads it through RegistrySearch), so
+        # on a machine that never held a record the first write would fail to open the key.
+        if (-not (Test-Path -LiteralPath $ProductKey)) { [void](New-Item -Path $ProductKey -Force) }
         Set-StringValue -Path $ProductKey -Name ($RecordPrefix + '\' + $deviceKey) -Value (Format-OriginalRecord -SlotName $chosen -Displaced $displaced -BackupPath $backupPath -DllName $dllName -FxKey $fxKey)
         [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = ($RecordPrefix + '\' + $deviceKey); Value = '' })
         Set-StringValue -Path $ProductKey -Name $DllNameValue -Value $dllName
@@ -1435,8 +1589,22 @@ function Invoke-RestoreOne {
     $regFile = Join-Path -Path $parsed.backup -ChildPath 'FxProperties.reg'
     $stateFile = Join-Path -Path $parsed.backup -ChildPath 'state.json'
     if (Test-Path -LiteralPath $regFile) {
-        & reg.exe import $regFile | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw ('registry import failed: ' + $regFile) }
+        # reg.exe import asks for KEY_ALL_ACCESS, which FxProperties refuses even to an
+        # administrator (docs/PLATFORM.md:55). Restore therefore writes the recorded values
+        # through the same rights-limited open the installer uses, and keeps the value type
+        # the export recorded so the result is byte-identical to the backup.
+        $backupValues = Read-RegBackup -Path $regFile
+        $backupKinds = Read-RegBackupKind -Path $regFile
+        foreach ($slotName in $SlotOrder) {
+            if (-not $backupValues.ContainsKey($slotName)) {
+                # Absent in the export means absent before the install: remove what Apply added.
+                Restore-SlotValue -FxKey $parsed.fxKey -Name (Get-SlotValueName -SlotName $slotName) -Values @() -ValueKind 'Absent'
+                continue
+            }
+            $slotKind = 'MultiString'
+            if ($backupKinds.ContainsKey($slotName)) { $slotKind = [string]$backupKinds[$slotName] }
+            Restore-SlotValue -FxKey $parsed.fxKey -Name (Get-SlotValueName -SlotName $slotName) -Values @($backupValues[$slotName]) -ValueKind $slotKind
+        }
     } elseif (Test-Path -LiteralPath $stateFile) {
         $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
         $fxKey = [string]$parsed.fxKey
@@ -1459,7 +1627,23 @@ function Invoke-RestoreOne {
             }
         }
     }
-    [void](Unregister-ApoDll -InstallDir $ApoDir -DllName $parsed.dll)
+    # A restore must finish even when the registration is already gone (an earlier unregister,
+    # or a hand cleanup); regsvr32 /u then exits non-zero and there is nothing left to remove.
+    try {
+        [void](Unregister-ApoDll -InstallDir $ApoDir -DllName $parsed.dll)
+    } catch {
+        # Only a registration that is really gone may pass; a locked or failing DLL must not.
+        if (Test-Path -LiteralPath ('Registry::HKEY_CLASSES_ROOT\CLSID\' + $Clsid)) { throw }
+        Write-Host ('restore: registration already gone for ' + $parsed.dll + ' (' + $_.Exception.Message + ')')
+    }
+    # Apply added LOCAL SERVICE read on the apo folder; the recorded SDDL puts the folder back
+    # exactly as it was, so the machine is left byte-comparable (offline review 2026-12-04).
+    $apoAclFile = Join-Path -Path $parsed.backup -ChildPath 'apo-acl.sddl'
+    if (Test-Path -LiteralPath $apoAclFile) {
+        $savedApoAcl = [System.IO.File]::ReadAllText($apoAclFile)
+        Set-FolderAclSddl -Path $ApoDir -Sddl $savedApoAcl
+        Write-Host ('restore: apo folder ACL put back (' + $ApoDir + ')')
+    }
     return ('restored ' + $DeviceKey + ' from ' + $parsed.backup)
 }
 
@@ -1478,6 +1662,26 @@ function Invoke-RestoreAll {
         } catch {
             $failed = $failed + 1
             Write-Host ('installer: restore failed for ' + $key + ': ' + $_.Exception.Message)
+        }
+    }
+    if ($failed -eq 0) {
+        # Restore deletes the product key only when every restored backup shows the install created
+        # it; a key that was already there belongs to an earlier install (offline review 2026-12-04).
+        $createdByInstall = $true
+        foreach ($key in @($records.Keys)) {
+            $parsed = Read-OriginalRecord -Text $records[$key]
+            $stateFile = Join-Path -Path $parsed.backup -ChildPath 'state.json'
+            $present = $true
+            if (Test-Path -LiteralPath $stateFile) {
+                $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+                if ($null -ne $state.PSObject.Properties['productKeyPresent']) { $present = [bool]$state.productKeyPresent }
+            }
+            if ($present) { $createdByInstall = $false }
+        }
+        if ($createdByInstall) {
+            Write-Host ('restore: install record key ' + (Remove-ProductKey -Path $ProductKey) + ' (the install created it)')
+        } else {
+            Write-Host 'restore: install record key kept (it existed before the install)'
         }
     }
     Restart-AudioService -NoRestart:$NoRestartArg
