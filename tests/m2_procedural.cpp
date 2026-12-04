@@ -8,7 +8,13 @@
 //
 // usage: os_m2_procedural <python-exe> <path-to-hrtf-convert.py> <scratch-file.oshr>
 
+#ifdef _WIN32
 #include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +24,26 @@
 #include "m2_check.h"
 #include "os/oshr.h"
 #include "os/procedural.h"
+
+namespace {
+
+// Runs argv[0] with argv and waits; returns its exit code, or -1 when it could not be started
+// or did not exit normally. No shell is involved on either platform, so paths need no quoting.
+int RunAndWait(const char* const* argv) {
+#ifdef _WIN32
+    return static_cast<int>(_spawnv(_P_WAIT, argv[0], argv));
+#else
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, argv[0], nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) {
+        return -1;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
+}  // namespace
 
 namespace {
 
@@ -46,8 +72,7 @@ int main(int argc, char** argv) {
     const char* arguments[] = {python.c_str(), tool.c_str(), "--emit",    scratch.c_str(),
                                "--layout",    "7.1",        "--rate",    "48000",
                                nullptr};
-    const int ptr_rc = static_cast<int>(_spawnv(_P_WAIT, python.c_str(), arguments));
-    const int rc = ptr_rc;
+    const int rc = RunAndWait(arguments);
     m2test::check(rc == 0, "the python tool emits a 7.1 set", static_cast<double>(rc), 0.0);
     if (rc != 0) return m2test::finish("m2_procedural");
 
