@@ -258,3 +258,77 @@ Decisions taken while re-reviewing the WP12 fixes (rows 295-315):
   above the loop made them prove what they claim.
 - **What this pass did not do:** no independent acceptance (the author reviewed its own diff), no
   live step, no commit, and nothing that only `audiodg` can prove (see "Not verified" in STATUS).
+
+## 2026-12-04 - WP14: WP13 follow-ups (offline)
+
+- **Item b has no red row by design.** `apo/src/chain_apo.cpp:550-557` already skips the stage and
+  resets it when `frames > capacity_frames`, so a 2049-frame test passes on the first run. Instead of
+  a fake red, the new assertions were proven live: inverting the bit-exact check made
+  `os_chain_spatial_fallback` fail with "FAIL oversized: the local stage is skipped and the block
+  passes through", and reverting restored green. A first probe ran only `os_chain_spatial` (mode
+  engaged) and passed - the check lives in `RunFallback`, so the probe must name the test that runs
+  the edited function.
+- **The address sanitizer is per target, not a global flag.** Emptying `CMAKE_CXX_FLAGS` to set
+  `/fsanitize=address` removed CMake's own `/EHsc` and produced `warning C4530`; `link.exe` also has
+  no such switch and answered `LNK4044 ... ignored`. The option now adds compile flags per target
+  after the targets exist, and the linker only gets `/DEBUG /INCREMENTAL:NO`.
+- **A ctest label run can lie.** `ctest -L asan` with no labelled test printed "No tests were
+  found!!!" and exited 0, so the red row is the printed message, not the exit code. The green row
+  carries the count (19/19).
+- **Item a widens paths, it does not restructure the reader.** `open_utf8` converts with
+  `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS)` and calls `_wfopen`; an invalid or empty UTF-8
+  path returns null and the existing "cannot open" error path reports it. No `\\?\` prefix: paths
+  beyond `MAX_PATH` remain outside this change and are recorded as an open defect.
+- **The config-path cell was one of three stale rows.** Rows 202 and 203 of the same table describe
+  drift that no longer exists (`CreateFileW` with delete sharing; stamp recorded after a successful
+  parse). WP14 owns only the path cell, so those two are reported under "Open defects" for WP8.
+- **The other agent committed mid-pass.** `ebc78b9` (18:31) carries the whole WP12/WP13 tree, so the
+  instructed `git diff` over six paths printed nothing; the review compared `51e4619..ebc78b9`
+  instead. Nothing in this pass committed, and the commit does not change the reviewed content.
+- **What this pass did not do:** no live step, no commit, no change under `apo/src` or `core/` beyond
+  the two file-open call sites, no edit to `SPEC.md`, `docs/ARCHITECTURE.md` or `docs/EVALUATION.md`.
+
+
+## 2026-12-04 - WP14 review (first agent)
+
+- **An acceptance command must live in the repository.** The sanitizer runner sat in an ignored build
+  folder with this machine's paths in it. The `asan` tests now carry their own `PATH` through
+  `ENVIRONMENT_MODIFICATION` (folder of `cl.exe`), so `ctest -L asan` is the whole command.
+- **A label covers the change it is meant to check.** `os_unit` tests the only product change in WP14
+  and is now labelled; `os_null_harness` stays out because it gates speed, not memory safety.
+
+## 2026-12-04 - WP7 step 1 live attempt (captain)
+
+- **The live proof found a registration gap, not a DSP gap.** The effect registers, `verify: ok` and the
+  endpoint's SFX slot carries our CLSID, yet `audiodg` never loads the DLL over four streams and writes
+  no line; `peak_dbfs=-53.98` in both bypass states. The ordered observations of
+  `docs/AUDIT-2026-12-04.md` section 3 were run in order: (1) module absent from `tasklist /m` for the
+  audiodg pid, (2) a WPR file+registry trace with no attributable read, (3) logger output only from
+  `regsvr32` in the primary path and all three fallbacks empty, (4) the engine does not recycle
+  (pid 12292 across 60 s).
+- **A stated hypothesis was falsified and is recorded as such.** "The engine's account cannot traverse
+  `%ProgramData%\LibreSpatial\apo`" looked plausible from `docs/INSTALL.md:231` versus the installer's
+  SY+BA ACL, but granting `S-1-5-19` read changed nothing, so the folder ACL is not the cause. The
+  program-files-versus-programdata question stays open for the owner and is not a fix.
+- **Three installer defects blocked the live step and were fixed because the repository's own documents
+  prescribe the behaviour:** `Open-WriteKey` now opens `FxProperties` with `ReadWriteSubTree` +
+  `SetValue` (`docs/PLATFORM.md:47-61`), `Invoke-Apply` creates `HKLM\SOFTWARE\LibreSpatial` before the
+  first record write, and `Invoke-RestoreOne` writes exported values back instead of `reg import`.
+  `tests/installer_check.ps1` covers all three (226 checks).
+- **Restore is the gate, and it passed byte-for-byte:** `FxProperties` and the Audio key compare clean
+  against the pre-run exports; the install record, CLSID and audio-engine record are gone; `audiosrv`
+  runs; `%ProgramData%\LibreSpatial` is back to one log file (with the lost 19430-byte content recorded
+  as a deviation, row 421).
+- **Next design decision, not a patch:** register like a shipped APO (Flags 15, Major 1 / Minor 0,
+  per-APO `APOInterface0`, no `DllPath`) and add logging in `CreateInstance`/`QueryInterface` before
+  another live run. Guessing around an unloaded module costs a session; the registration table is
+  evidence another agent can check offline.
+
+
+## 2026-12-04 - review of WP7 step 1 (first agent)
+
+- **The slot is one CLSID.** Apply wrote `,5` as a multi-string list (ours plus the displaced effect);
+  the platform keeps lists in the composite keys. The APO already chains the displaced effect, so
+  the slot now holds our CLSID alone as `REG_SZ`, and every restore path returns the original type.
+- **Look at the values the engine reads before changing the registration.** The registration lead
+  compared us with installed products' records; values come from public documentation instead.
