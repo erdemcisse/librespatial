@@ -1430,7 +1430,13 @@ function Invoke-Apply {
 
         # Nothing else creates the product key (the MSI only reads it through RegistrySearch), so
         # on a machine that never held a record the first write would fail to open the key.
-        if (-not (Test-Path -LiteralPath $ProductKey)) { [void](New-Item -Path $ProductKey -Force) }
+        # The registry API, not the provider: New-Item under HKLM\SOFTWARE is refused on a real
+        # machine even elevated, and CreateSubKey opens the key when it already exists.
+        if (-not (Test-Path -LiteralPath $ProductKey)) {
+            $created = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($ProductSubKey)
+            if ($null -eq $created) { throw ('cannot create ' + $ProductKeyName) }
+            $created.Close()
+        }
         Set-StringValue -Path $ProductKey -Name ($RecordPrefix + '\' + $deviceKey) -Value (Format-OriginalRecord -SlotName $chosen -Displaced $displaced -BackupPath $backupPath -DllName $dllName -FxKey $fxKey)
         [void]$journal.Add(@{ Kind = 'value'; Path = $ProductKey; Name = ($RecordPrefix + '\' + $deviceKey); Value = '' })
         Set-StringValue -Path $ProductKey -Name $DllNameValue -Value $dllName

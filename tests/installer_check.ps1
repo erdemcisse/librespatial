@@ -911,6 +911,11 @@ $z1UndoText = (Get-Command Undo-Journal).Definition
 Expect 'a rolled-back apply puts the apo ACL back' (($z1UndoText.Contains("'acl'")) -and ($z1UndoText.Contains('Set-FolderAclSddl'))) 'True'
 $z1RestoreText = (Get-Command Invoke-RestoreOne).Definition
 Expect 'restore puts the recorded apo ACL back' ($z1RestoreText.Contains('apo-acl.sddl')) 'True'
+# The registry provider's New-Item under HKLM\SOFTWARE is refused on the owner's machine even
+# elevated ("Requested registry access is not allowed", live 2026-12-04), while the registry
+# API's CreateSubKey works there; Apply has to create the product key through the API.
+Expect 'apply creates the product key through the registry API' ($z1ApplyText.Contains('CreateSubKey($ProductSubKey)')) 'True'
+Expect 'apply does not create the product key with the registry provider' ($z1ApplyText.Contains('New-Item -Path $ProductKey')) 'False'
 $z1StateText = (Get-Command Save-Backup).Definition
 Expect 'the backup records whether the product key existed' ($z1StateText.Contains('productKeyPresent')) 'True'
 Expect 'apply journals the product key before it creates it' ($z1ApplyText.Contains("Kind = 'productkey'")) 'True'
