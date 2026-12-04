@@ -1,5 +1,10 @@
 # LibreSpatial
 
+[![CI](https://github.com/erdemcisse/librespatial/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/erdemcisse/librespatial/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/github/license/erdemcisse/librespatial)](LICENSE)
+![Platform: Windows 10/11 x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)
+![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)
+
 A system-wide spatial-audio and headphone-correction engine for Windows: stereo and
 multichannel become binaural through a real HRTF, any pair of headphones gets a correction
 curve picked by device name or USB ID, and the whole thing sits in the audio engine so every
