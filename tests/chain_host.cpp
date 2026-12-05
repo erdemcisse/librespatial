@@ -77,14 +77,23 @@ int MarkerCount(const std::wstring& path, const char* needle) {
 // LIBRESPATIAL_LOG_DIR names (CMake points every APO test at build-apo/test-logs). Reading that
 // file back is the only way a check here can prove the lines exist: the live run's last line only
 // identifies the fatal call if the lines around it are known to be written.
+std::string ReadOneLog(const std::wstring& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) return {};
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
 std::string ReadApoLog() {
     wchar_t directory[MAX_PATH] = {};
     const DWORD length = GetEnvironmentVariableW(L"LIBRESPATIAL_LOG_DIR", directory, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return {};
-    const std::wstring path = std::wstring(directory) + L"\\apo.log";
-    std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) return {};
-    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    // The writer rotates apo.log to apo.1.log once it passes its size cap (apo/src/apo_log.cpp
+    // kMaxLogBytes), and the shared test directory grows with every run. When the rotation fires
+    // during this run, the lines written before it - including the entry traces checked below -
+    // end up in the rotated file, so both are read. Measured 2026-12-05: a pre-filled apo.log
+    // made "GetEffectsList entry line" fail with this run's early lines in apo.1.log.
+    const std::wstring dir(directory);
+    return ReadOneLog(dir + L"\\apo.1.log") + ReadOneLog(dir + L"\\apo.log");
 }
 
 bool LogHas(const std::string& log, const std::string& needle) {

@@ -50,7 +50,10 @@ UI hiccup into an audio glitch. The slot rule is `INSTALL.md`'s ladder (D6).
   come from `prepare/process` preallocated state; the scratch arena is sized at
   `LockForProcess` from `(channels, block, taps)`.
 - **Failure ladder** (the reason a bad profile must never kill audio):
-  1. Missing/corrupt `.oshr` → run with the built-in procedural HRTF (no file needed).
+  1. Missing/corrupt `.oshr` → run with the built-in procedural HRTF (no file needed). The
+     stage line says which it was: `set file` when a set was read, `built-in (no set file
+     installed for <rate> Hz)`, `built-in (set file denied (win32 <n>))` or
+     `built-in (oshr: ...)` otherwise.
   2. Corrupt profile or unsupported rate → EQ stage bypassed, spatial stage kept.
   3. Any RT failure → whole APO becomes a pass-through memcpy for the rest of the stream,
      and a single throttled line is written to `logs\apo.log` from the deferred (non-RT) logger.
@@ -136,11 +139,17 @@ v1.0 ships only what the bypass switch and the installer need:
 Later milestones add read-only data next to it, installed by the MSI and never written by users:
 
 ```
-  hrtf\sadie2-48000.oshr      # converted sets, one per rate
-  hrtf\procedural-48000.oshr  # generated on first run, always present
+  hrtf\<set>-<rate>.oshr      # optional on-disk sets, one file per rate
   profiles\<id>.json          # per-headphone EQ profiles (biquad list + provenance)
   devices.sqlite              # matching store: bt_name_regex / usb_vidpid / lineout
 ```
+
+v1.0 installs none of these and creates no `hrtf\` folder: nothing on disk is required for the
+spatial stage, which builds the procedural set in memory at `LockForProcess` (section 3, failure
+ladder step 1). An on-disk set is the later milestone; the MSI will install the files and the
+`hrtf\` ACL with them. Until then a set placed there by hand must be readable by `LocalService`
+(see `INSTALL.md`, "Files, folders and who may write them"), or the stage logs
+`set file denied (win32 5)` and falls back.
 
 ACLs: the folder-by-folder table in `INSTALL.md` ("Files, folders and who may write them") is
 the single source. audiodg runs as `LocalService` and cannot read `C:\Users\*`, so **no per-user

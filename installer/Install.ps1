@@ -345,27 +345,108 @@ function Set-PrivateFolderAcl {
 # The installed DLL sits in the apo folder and audiodg, which runs as LOCAL SERVICE, has to open
 # it before it can host the effect. The grant is additive: whatever the folder held before is
 # journalled as an SDDL string and put back byte for byte by rollback and by restore.
-function Get-FolderAclSddl {
+function Get-PathAclSddl {
     param([string]$Path)
-    if (-not [System.IO.Directory]::Exists($Path)) { return '' }
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    if ((-not [System.IO.Directory]::Exists($Path)) -and (-not [System.IO.File]::Exists($Path))) { return '' }
     $acl = Get-Acl -LiteralPath $Path
     return $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
 }
 
-function Set-FolderAclSddl {
-    param([string]$Path, [string]$Sddl)
+function Get-FolderAclSddl {
+    param([string]$Path)
+    return (Get-PathAclSddl -Path $Path)
+}
+
+# Everything the folder holds, with each entry's own descriptor, so a rollback can put the
+# machine back exactly: a folder descriptor alone never reached the children and left the
+# LOCAL SERVICE entry on the installed DLL (row 506).
+function Get-AclRecord {
+    param([string]$Path)
+    $record = [ordered]@{ Sddl = (Get-PathAclSddl -Path $Path); Children = @() }
+    if ([string]::IsNullOrWhiteSpace([string]$record.Sddl)) { return $record }
+    if (-not [System.IO.Directory]::Exists($Path)) { return $record }
+    $root = [System.IO.Path]::GetFullPath($Path)
+    $children = New-Object System.Collections.ArrayList
+    foreach ($item in @(Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction Stop)) {
+        $relative = $item.FullName.Substring($root.Length).TrimStart('\')
+        [void]$children.Add([ordered]@{ Path = $relative; Sddl = (Get-PathAclSddl -Path $item.FullName); Directory = [bool]$item.PSIsContainer })
+    }
+    $record.Children = @($children)
+    return $record
+}
+
+# The restore is measured, not assumed. Measured on this machine 2026-12-04 and 2026-12-05:
+# SetFileSecurityW writes the recorded ACEs verbatim but drops the DACL control flags the SDDL
+# carries (D:AI came back as D:), and Set-Acl never returns the recorded flags either. So the
+# descriptor is written with SetFileSecurityW first, and a descriptor whose header carries a
+# flag is written a second time through SetNamedSecurityInfoW with that flag: P as protected
+# with the recorded entries, AI as unprotected with the folder's own entries only, which lets
+# the parent's inheritable entries apply again. Measured 2026-12-05 that writing the recorded
+# INHERITED_ACE entries back is not stable (the system re-derives and reorders them). Anything
+# that still differs is an error, not a shrug.
+
+# The DACL pointer inside a converted security descriptor, or zero when it carries none.
+function Get-DescriptorDacl {
+    param([System.IntPtr]$Descriptor)
+    $present = $false
+    $dacl = [System.IntPtr]::Zero
+    $defaulted = $false
+    if (-not [LibreSpatial.AclRestore]::GetSecurityDescriptorDacl($Descriptor, [ref]$present, [ref]$dacl, [ref]$defaulted)) { return [System.IntPtr]::Zero }
+    if (-not $present) { return [System.IntPtr]::Zero }
+    return $dacl
+}
+
+# The recorded DACL without its inherited entries, in the SDDL form a descriptor is built from:
+# the folder's own entries plus the auto-inherited header flag. Writing this unprotected lets
+# the parent propagate its inheritable entries again instead of them being copied back as
+# explicit ones (measured 2026-12-05 to be the only stable form).
+function Get-ExplicitDaclSddl {
+    param([string]$Sddl)
+    $explicit = 'D:AI'
+    foreach ($part in ($Sddl -split '(?=\()')) {
+        if ($part -notmatch '^\(') { continue }
+        $fields = ($part.TrimStart('(').TrimEnd(')') -split ';')
+        if ($fields.Count -lt 6) { continue }
+        if ($fields[1] -match 'ID') { continue }
+        $explicit = $explicit + $part.TrimEnd(')') + ')'
+    }
+    return $explicit
+}
+function Set-PathAclSddl {
+    param([string]$Path, [string]$Sddl, [switch]$Create)
     if ([string]::IsNullOrWhiteSpace($Sddl)) { return }
-    if (-not [System.IO.Directory]::Exists($Path)) { [void][System.IO.Directory]::CreateDirectory($Path) }
-    # Set-Acl merges inherited entries and rewrites the auto-inherited flag, and
-    # SetNamedSecurityInfo marks the written DACL auto-inherited, so neither gives back the
-    # recorded descriptor. SetFileSecurity writes the descriptor as recorded; measured on this
-    # machine: the SDDL comes back byte for byte.
+    if ((-not [System.IO.Directory]::Exists($Path)) -and (-not [System.IO.File]::Exists($Path))) {
+        if (-not $Create) { throw ('the recorded ACL target is gone: ' + $Path) }
+        [void][System.IO.Directory]::CreateDirectory($Path)
+    }
     if (-not ('LibreSpatial.AclRestore' -as [type])) {
         Add-Type -Namespace LibreSpatial -Name AclRestore -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out System.IntPtr descriptor, out uint size);
+public const uint DaclSecurityInformation = 4;
+public const uint ProtectedDaclSecurityInformation = 0x80000000;
+public const uint UnprotectedDaclSecurityInformation = 0x20000000;
 [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern bool SetFileSecurityW(string name, uint info, System.IntPtr descriptor);
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool GetSecurityDescriptorDacl(System.IntPtr descriptor, out bool present, out System.IntPtr dacl, out bool defaulted);
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint SetNamedSecurityInfoW(string name, uint objectType, uint securityInfo, System.IntPtr owner, System.IntPtr group, System.IntPtr dacl, System.IntPtr sacl);
+// An SDDL cannot express an empty DACL ('D:' alone is not a valid descriptor), so a DACL that
+// was entirely inherited is cleared binary: a present DACL with no entries, written unprotected
+// so the parent's inheritable entries apply again. Measured byte-exact 2026-12-05.
+public static uint ClearExplicitDacl(string path) {
+    System.IntPtr acl = System.Runtime.InteropServices.Marshal.AllocHGlobal(8);
+    try {
+        System.Runtime.InteropServices.Marshal.WriteByte(acl, 0, 2);
+        System.Runtime.InteropServices.Marshal.WriteByte(acl, 1, 0);
+        System.Runtime.InteropServices.Marshal.WriteInt16(acl, 2, 8);
+        System.Runtime.InteropServices.Marshal.WriteInt16(acl, 4, 0);
+        System.Runtime.InteropServices.Marshal.WriteInt16(acl, 6, 0);
+        return SetNamedSecurityInfoW(path, 1, DaclSecurityInformation | UnprotectedDaclSecurityInformation, System.IntPtr.Zero, System.IntPtr.Zero, acl, System.IntPtr.Zero);
+    } finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(acl); }
+}
 [System.Runtime.InteropServices.DllImport("kernel32.dll")]
 public static extern System.IntPtr LocalFree(System.IntPtr handle);
 '@
@@ -375,13 +456,136 @@ public static extern System.IntPtr LocalFree(System.IntPtr handle);
     if (-not [LibreSpatial.AclRestore]::ConvertStringSecurityDescriptorToSecurityDescriptorW($Sddl, 1, [ref]$descriptor, [ref]$size)) {
         throw ('the recorded ACL is not a valid security descriptor: ' + $Sddl)
     }
+    $daclFlags = ''
+    $flagMatch = [regex]::Match($Sddl, 'D:([A-Za-z]*)')
+    if ($flagMatch.Success) { $daclFlags = $flagMatch.Groups[1].Value }
     try {
-        # DACL_SECURITY_INFORMATION (4): the install never changes owner, group or the SACL.
-        if (-not [LibreSpatial.AclRestore]::SetFileSecurityW($Path, 4, $descriptor)) {
+        # DACL_SECURITY_INFORMATION (4), rung 1: write the recorded DACL verbatim.
+        if (-not [LibreSpatial.AclRestore]::SetFileSecurityW($Path, [LibreSpatial.AclRestore]::DaclSecurityInformation, $descriptor)) {
             throw ('restoring the recorded ACL failed with win32 error ' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
         }
+        if ((Get-PathAclSddl -Path $Path) -ceq $Sddl) { return }
+        $restored = $false
+        if ($daclFlags.Contains('P')) {
+            # Rung 2, measured 2026-12-05: a protected descriptor comes back only when the
+            # protected flag is set and the recorded entries are written back as they are.
+            $dacl = Get-DescriptorDacl -Descriptor $descriptor
+            if ($dacl -ne [System.IntPtr]::Zero) {
+                $info = [LibreSpatial.AclRestore]::DaclSecurityInformation -bor [LibreSpatial.AclRestore]::ProtectedDaclSecurityInformation
+                $code = [LibreSpatial.AclRestore]::SetNamedSecurityInfoW($Path, 1, $info, [System.IntPtr]::Zero, [System.IntPtr]::Zero, $dacl, [System.IntPtr]::Zero)
+                if ($code -ne 0) { throw ('restoring the recorded ACL failed with win32 error ' + $code) }
+                $restored = $true
+            }
+        } elseif ($daclFlags.Contains('AI')) {
+            # Rung 3, measured 2026-12-05: an auto-inherited descriptor cannot be written back
+            # verbatim (its entries carry INHERITED_ACE, which the system re-derives and
+            # reorders). Write the folder's own entries and let the parent propagate again.
+            $explicitSddl = Get-ExplicitDaclSddl -Sddl $Sddl
+            if ($explicitSddl -eq 'D:AI') {
+                # Entirely inherited: clear the DACL binary and let the parent propagate.
+                $code = [LibreSpatial.AclRestore]::ClearExplicitDacl($Path)
+                if ($code -ne 0) { throw ('restoring the recorded ACL failed with win32 error ' + $code) }
+                $restored = $true
+            } else {
+            $explicit = [System.IntPtr]::Zero
+            $explicitSize = [uint32]0
+            if ([LibreSpatial.AclRestore]::ConvertStringSecurityDescriptorToSecurityDescriptorW($explicitSddl, 1, [ref]$explicit, [ref]$explicitSize)) {
+                try {
+                    $dacl = Get-DescriptorDacl -Descriptor $explicit
+                    if ($dacl -ne [System.IntPtr]::Zero) {
+                        $info = [LibreSpatial.AclRestore]::DaclSecurityInformation -bor [LibreSpatial.AclRestore]::UnprotectedDaclSecurityInformation
+                        $code = [LibreSpatial.AclRestore]::SetNamedSecurityInfoW($Path, 1, $info, [System.IntPtr]::Zero, [System.IntPtr]::Zero, $dacl, [System.IntPtr]::Zero)
+                        if ($code -ne 0) { throw ('restoring the recorded ACL failed with win32 error ' + $code) }
+                        $restored = $true
+                    }
+                } finally {
+                    if ($explicit -ne [System.IntPtr]::Zero) { [void][LibreSpatial.AclRestore]::LocalFree($explicit) }
+                }
+            }
+            }
+        }
+        if ($restored -and ((Get-PathAclSddl -Path $Path) -ceq $Sddl)) { return }
+        throw ('restoring the recorded ACL is not byte-exact: actual ' + (Get-PathAclSddl -Path $Path) + ' != recorded ' + $Sddl)
     } finally {
         if ($descriptor -ne [System.IntPtr]::Zero) { [void][LibreSpatial.AclRestore]::LocalFree($descriptor) }
+    }
+}
+
+function Set-FolderAclSddl {
+    param([string]$Path, [string]$Sddl)
+    Set-PathAclSddl -Path $Path -Sddl $Sddl -Create
+}
+
+# Restores a folder and every child that was recorded with it, parents first so a child whose
+# descriptor was auto-inherited is re-inherited from the folder that is already back.
+function Restore-AclRecord {
+    param([string]$Path, [string]$Sddl, $Children)
+    if ([string]::IsNullOrWhiteSpace($Sddl)) {
+        # Nothing was there before the install: remove what the install created, but only when
+        # the folder is empty, and say so when it is not.
+        if ([System.IO.Directory]::Exists($Path)) {
+            $left = @([System.IO.Directory]::EnumerateFileSystemEntries($Path))
+            if ($left.Count -eq 0) {
+                [System.IO.Directory]::Delete($Path)
+                Write-Host ('rollback: removed the folder the install created (' + $Path + ')')
+            } else {
+                Write-Host ('rollback: the folder did not exist before the install but still holds ' + $left.Count + ' item(s); left in place (' + $Path + ')')
+            }
+        }
+        return
+    }
+    Set-PathAclSddl -Path $Path -Sddl $Sddl -Create
+    $childList = @()
+    if ($null -ne $Children) { $childList = @($Children) }
+    foreach ($child in $childList) {
+        $relative = [string]$child.Path
+        if ([string]::IsNullOrWhiteSpace($relative)) { continue }
+        $childPath = Join-Path -Path $Path -ChildPath $relative
+        if ((-not [System.IO.Directory]::Exists($childPath)) -and (-not [System.IO.File]::Exists($childPath))) { continue }
+        Set-PathAclSddl -Path $childPath -Sddl ([string]$child.Sddl)
+    }
+}
+
+# A file the engine still hosts cannot be deleted; the ACL is the part the install granted, so
+# the LOCAL SERVICE entries are taken out and everything else is left alone.
+function Remove-ServiceAce {
+    param([string]$Path)
+    $sddl = Get-PathAclSddl -Path $Path
+    if ([string]::IsNullOrWhiteSpace($sddl)) { return 0 }
+    $daclStart = $sddl.IndexOf('D:')
+    if ($daclStart -lt 0) { return 0 }
+    $head = $sddl.Substring(0, $daclStart)
+    $parts = $sddl.Substring($daclStart) -split '\('
+    $kept = New-Object System.Collections.ArrayList
+    $removed = 0
+    for ($index = 1; $index -lt $parts.Count; $index++) {
+        $part = $parts[$index].TrimEnd(')')
+        if ($part -match ';;;(LS|S-1-5-19)$') { $removed = $removed + 1; continue }
+        [void]$kept.Add('(' + $part + ')')
+    }
+    if ($removed -eq 0) { return 0 }
+    Set-PathAclSddl -Path $Path -Sddl ($head + $parts[0] + ($kept -join ''))
+    return $removed
+}
+
+function Remove-InstalledDll {
+    param([string]$InstallDir, [string]$DllName, [string]$Existed = '', [string]$Sddl = '')
+    if ([string]::IsNullOrWhiteSpace($DllName)) { return 'missing' }
+    $target = Join-Path -Path $InstallDir -ChildPath $DllName
+    [void](Unregister-ApoDll -InstallDir $InstallDir -DllName $DllName)
+    if (-not [System.IO.File]::Exists($target)) { return 'missing' }
+    if ($Existed -eq 'True') {
+        if (-not [string]::IsNullOrWhiteSpace($Sddl)) { Set-PathAclSddl -Path $target -Sddl $Sddl }
+        Write-Host ('rollback: the DLL existed before the install and was left in place (' + $target + ')')
+        return 'kept'
+    }
+    try {
+        [System.IO.File]::Delete($target)
+        return 'deleted'
+    } catch {
+        $stripped = Remove-ServiceAce -Path $target
+        Write-Host ('rollback: could not delete ' + $target + ' (' + $_.Exception.Message + '); LOCAL SERVICE entries removed: ' + $stripped)
+        return 'locked'
     }
 }
 
@@ -394,6 +598,41 @@ function Grant-ServiceFolderRead {
     $acl.AddAccessRule($rule)
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
+# audiodg runs as LOCAL SERVICE and cannot load a module it may not read: on this machine the
+# engine silently skipped an unreadable module before the installer granted the folder (rows
+# 444-446). The installer's own grant names the service SID directly; the other SIDs below are
+# the groups the platform documents for that account, so a folder under a normal system ACL is
+# accepted and a folder narrowed to SYSTEM and Administrators is not. A token dump of a running
+# LOCAL SERVICE process was attempted on 2026-12-05 and refused (not elevated), so the group list
+# is the documented one, not a measured token.
+function Get-ServiceReadSids {
+    return @('S-1-5-19', 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+}
+
+# Returns @{ Ok = $true/false; Reason = ... } for the folder that holds the file.
+function Get-ServiceFolderRead {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return @{ Ok = $false; Reason = 'no path' } }
+    $folder = $Path
+    if (-not [System.IO.Directory]::Exists($folder)) { $folder = [System.IO.Path]::GetDirectoryName($Path) }
+    if ([string]::IsNullOrWhiteSpace($folder) -or (-not [System.IO.Directory]::Exists($folder))) {
+        return @{ Ok = $false; Reason = 'the folder does not exist: ' + $Path }
+    }
+    $readers = @(Get-ServiceReadSids)
+    try { $acl = Get-Acl -LiteralPath $folder } catch { return @{ Ok = $false; Reason = $_.Exception.Message } }
+    $found = New-Object System.Collections.ArrayList
+    foreach ($rule in $acl.Access) {
+        if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+        # FILE_READ_DATA is the low bit of every read, read-and-execute and full-control mask.
+        if ((([int64]$rule.FileSystemRights) -band 1) -ne 1) { continue }
+        $sidValue = ''
+        try { $sidValue = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sidValue = '' }
+        if (($sidValue.Length -gt 0) -and ($readers -contains $sidValue) -and (-not $found.Contains($sidValue))) { [void]$found.Add($sidValue) }
+    }
+    if ($found.Count -gt 0) { return @{ Ok = $true; Reason = (@($found) -join ',') } }
+    return @{ Ok = $false; Reason = 'no read entry for LOCAL SERVICE or a group it carries (' + ($folder) + ')' }
+}
+
 function Assert-AdminFolderOwner {
     param([string]$Path, [string]$OwnerSid = '')
     $ownerText = $OwnerSid
@@ -877,8 +1116,10 @@ function Remove-AttributedClsid {
     return 'deleted'
 }
 
-function Register-ApoDll {
-    param([string]$Source, [string]$InstallDir)
+# The installed name is versioned, and Apply has to know it before the copy: whether the file was
+# already there decides between deleting it and putting its own ACL back on rollback.
+function Get-InstalledDllName {
+    param([string]$Source)
     if ([string]::IsNullOrWhiteSpace($Source)) { throw 'no DLL path given (-DllPath)' }
     if (-not (Test-Path -LiteralPath $Source)) { throw ('DLL not found: ' + $Source) }
     $version = ''
@@ -886,7 +1127,12 @@ function Register-ApoDll {
     if ([string]::IsNullOrWhiteSpace($version)) {
         try { $version = [string]([System.Reflection.AssemblyName]::GetAssemblyName($Source)).Version } catch { $version = '' }
     }
-    $name = Get-VersionedDllName -FileName ([System.IO.Path]::GetFileName($Source)) -Version $version
+    return (Get-VersionedDllName -FileName ([System.IO.Path]::GetFileName($Source)) -Version $version)
+}
+
+function Register-ApoDll {
+    param([string]$Source, [string]$InstallDir)
+    $name = Get-InstalledDllName -Source $Source
     [void][System.IO.Directory]::CreateDirectory($InstallDir)
     $target = Join-Path -Path $InstallDir -ChildPath $name
     Copy-Item -LiteralPath $Source -Destination $target -Force
@@ -1070,13 +1316,18 @@ function Undo-Journal {
                     [void](Restore-Guard -Recorded ([string]$step.Value))
                 }
                 'dll' {
-                    [void](Unregister-ApoDll -InstallDir $step.InstallDir -DllName $step.DllName)
+                    [void](Remove-InstalledDll -InstallDir $step.InstallDir -DllName $step.DllName -Existed ([string]$step.Existed) -Sddl ([string]$step.Sddl))
                 }
                 'mode' {
                     [void](Remove-Value -Path $step.Path -Name $step.Name)
                 }
                 'acl' {
-                    Set-FolderAclSddl -Path $step.Path -Sddl ([string]$step.Sddl)
+                    Restore-AclRecord -Path $step.Path -Sddl ([string]$step.Sddl) -Children $step.Children
+                    $hasChildren = $false
+                    if ($step -is [System.Collections.IDictionary]) { $hasChildren = $step.ContainsKey('Children') }
+                    if (-not $hasChildren) {
+                        Write-Host 'rollback: no child ACL record in this journal (older backup); the folder was restored, its children were not recorded'
+                    }
                 }
             }
         } catch {
@@ -1306,7 +1557,17 @@ function Invoke-Verify {
         if ((-not [string]::IsNullOrWhiteSpace($recordedPath)) -and ([System.IO.Path]::GetFileName($recordedPath) -ieq $parsed.dll)) {
             $dllPath = $recordedPath
         }
-        if (-not (Test-Path -LiteralPath $dllPath)) { [void]$problems.Add('registered DLL is missing: ' + $dllPath) }
+        if (-not (Test-Path -LiteralPath $dllPath)) {
+            [void]$problems.Add('registered DLL is missing: ' + $dllPath)
+        } else {
+            # Existence is not enough: audiodg opens the module as LOCAL SERVICE and skips one it
+            # may not read (rows 444-446). Without this the MSI verify passed on a folder a failed
+            # apply had narrowed to SYSTEM and Administrators (D-ACL-1's neighbour).
+            $serviceRead = Get-ServiceFolderRead -Path $dllPath
+            if (-not $serviceRead.Ok) {
+                [void]$problems.Add('local service cannot read ' + $dllPath + ' (ACL: ' + $serviceRead.Reason + ')')
+            }
+        }
     }
     if ($problems.Count -gt 0) { throw ('verify failed: ' + (@($problems) -join '; ')) }
     Write-Host 'verify: ok'
@@ -1399,6 +1660,14 @@ function Invoke-Apply {
     $backupPath = ''
     $dllName = ''
     try {
+        # Recorded before the first write, and at the product root rather than at the apo folder:
+        # Initialize-ProductFolders narrows the root, the backup folder and the apo folder, so a
+        # record taken afterwards puts the installer's own ACLs back instead of the ones the
+        # machine had (rows 495, 506: D:AI came back as D:P). A record of the apo folder alone
+        # cannot be restored byte-exact after its parent was narrowed, because the inherited
+        # entries come from the parent and the parent therefore has to be put back first.
+        $productRecord = Get-AclRecord -Path $ProgramDataRoot
+        [void]$journal.Add(@{ Kind = 'acl'; Path = $ProgramDataRoot; Sddl = [string]$productRecord.Sddl; Children = @($productRecord.Children) })
         # The product folders are created and narrowed before the first write: the backup, the
         # installed DLL and the records must not sit under an ACL a standard user inherits
         # (review I3).
@@ -1412,15 +1681,20 @@ function Invoke-Apply {
         $originalKind = Get-SlotValueKind -FxKey $fxKey -Name $valueName
         [void]$journal.Add(@{ Kind = 'slot'; Path = $fxKey; Name = $valueName; Values = $originalValues; ValueKind = $originalKind })
 
-        # audiodg runs as LOCAL SERVICE and has to read the DLL it hosts. The previous ACL goes
-        # into the journal and into the backup folder, so rollback and restore both put it back.
-        $apoAclBefore = Get-FolderAclSddl -Path $ApoDir
-        [void]$journal.Add(@{ Kind = 'acl'; Path = $ApoDir; Sddl = $apoAclBefore })
-        [System.IO.File]::WriteAllText((Join-Path -Path $backupPath -ChildPath 'apo-acl.sddl'), $apoAclBefore, (New-Object System.Text.UTF8Encoding($false)))
+        # audiodg runs as LOCAL SERVICE and has to read the DLL it hosts. The record taken before
+        # the first write goes into the backup folder too, so restore puts back the ACL the
+        # machine had, children included.
+        [System.IO.File]::WriteAllText((Join-Path -Path $backupPath -ChildPath 'apo-acl.sddl'), [string]$productRecord.Sddl, (New-Object System.Text.UTF8Encoding($false)))
+        $childrenJson = @{ path = $ProgramDataRoot; children = @($productRecord.Children) } | ConvertTo-Json -Depth 5
+        [System.IO.File]::WriteAllText((Join-Path -Path $backupPath -ChildPath 'apo-acl-children.json'), $childrenJson, (New-Object System.Text.UTF8Encoding($false)))
         Grant-ServiceFolderRead -Path $ApoDir
 
+        $dllTarget = Join-Path -Path $ApoDir -ChildPath (Get-InstalledDllName -Source $DllPathArg)
+        $dllExisted = [string][System.IO.File]::Exists($dllTarget)
+        $dllSddlBefore = ''
+        if ($dllExisted -eq 'True') { $dllSddlBefore = Get-PathAclSddl -Path $dllTarget }
         $dllName = Register-ApoDll -Source $DllPathArg -InstallDir $ApoDir
-        [void]$journal.Add(@{ Kind = 'dll'; InstallDir = $ApoDir; DllName = $dllName })
+        [void]$journal.Add(@{ Kind = 'dll'; InstallDir = $ApoDir; DllName = $dllName; Existed = $dllExisted; Sddl = $dllSddlBefore })
 
         Write-SlotValue -FxKey $fxKey -Name $valueName -Clsid $ClsidArg
         if (-not $modePresent) {
@@ -1642,13 +1916,26 @@ function Invoke-RestoreOne {
         if (Test-Path -LiteralPath ('Registry::HKEY_CLASSES_ROOT\CLSID\' + $Clsid)) { throw }
         Write-Host ('restore: registration already gone for ' + $parsed.dll + ' (' + $_.Exception.Message + ')')
     }
-    # Apply added LOCAL SERVICE read on the apo folder; the recorded SDDL puts the folder back
-    # exactly as it was, so the machine is left byte-comparable (offline review 2026-12-04).
+    # Apply added LOCAL SERVICE read on the apo folder; the record taken before the first write
+    # puts the folder and every child back exactly as they were (offline review 2026-12-04).
     $apoAclFile = Join-Path -Path $parsed.backup -ChildPath 'apo-acl.sddl'
     if (Test-Path -LiteralPath $apoAclFile) {
         $savedApoAcl = [System.IO.File]::ReadAllText($apoAclFile)
-        Set-FolderAclSddl -Path $ApoDir -Sddl $savedApoAcl
-        Write-Host ('restore: apo folder ACL put back (' + $ApoDir + ')')
+        $savedChildren = $null
+        $savedAclPath = $ApoDir
+        $childrenFile = Join-Path -Path $parsed.backup -ChildPath 'apo-acl-children.json'
+        if (Test-Path -LiteralPath $childrenFile) {
+            $savedRecord = Get-Content -LiteralPath $childrenFile -Raw | ConvertFrom-Json
+            $savedChildren = $savedRecord.children
+            # Backups taken before 2026-12-05 carry no path: their record is the apo folder.
+            if ($savedRecord.PSObject.Properties['path']) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$savedRecord.path)) { $savedAclPath = [string]$savedRecord.path }
+            }
+        } else {
+            Write-Host 'restore: this backup has no child ACL record (older backup); the folder was restored, its children were not recorded'
+        }
+        Restore-AclRecord -Path $savedAclPath -Sddl $savedApoAcl -Children $savedChildren
+        Write-Host ('restore: apo folder ACL put back (' + $savedAclPath + ')')
     }
     return ('restored ' + $DeviceKey + ' from ' + $parsed.backup)
 }

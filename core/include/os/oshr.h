@@ -43,10 +43,35 @@ struct OshrSet {
     usize frames() const { return positions.size(); }
 };
 
+// Why a set file could not be read. The APO log names the reason, so a live trace says whether
+// the file was absent, unreadable or damaged instead of one generic "cannot read file".
+enum class OshrReadStatus {
+    Ok,
+    NotFound,
+    AccessDenied,
+    IoError,     // anything else the filesystem reported (sharing violation, device error)
+    ShortRead,   // fewer bytes arrived than the file size promised
+    BadHeader,   // too short for a header, wrong magic, unknown version
+    BadPayload,  // fields out of range, size or checksum mismatch
+};
+
+struct OshrReadError {
+    OshrReadStatus status = OshrReadStatus::Ok;
+    unsigned long win32 = 0;   // the Win32 error behind NotFound/AccessDenied/IoError, else 0
+    usize bytes_read = 0;      // ShortRead only
+    usize bytes_expected = 0;  // ShortRead only
+};
+
+// The one wording of a failed read, so the message the log shows and the message a caller gets
+// cannot drift apart.
+std::string OshrReadMessage(const OshrReadError& detail);
+
 // `path` is UTF-8 on every platform. On Windows the implementation widens it to UTF-16 and
 // opens the file with the wide runtime call, so a directory outside the ANSI code page works.
 bool write_oshr(const std::string& path, const OshrSet& set, std::string* error);
 bool read_oshr(const std::string& path, OshrSet* out, std::string* error);
+// `detail` (optional) receives the status and, where one applies, the Win32 error code.
+bool read_oshr(const std::string& path, OshrSet* out, std::string* error, OshrReadError* detail);
 
 // Index of the first arrival: the first sample reaching `threshold` of the peak
 // magnitude, searched over all channels of one HRIR pair. KEMAR's raw files carry ~30

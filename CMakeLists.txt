@@ -267,7 +267,8 @@ if(BUILD_APO AND BUILD_TESTING)
 
   add_executable(os_chain_spatial tests/chain_spatial.cpp)
   target_include_directories(os_chain_spatial PRIVATE ${WDK_APO_KM_DIR})
-  target_link_libraries(os_chain_spatial PRIVATE ole32)
+  # oscore: the file mode writes its set fixture with the container's own writer.
+  target_link_libraries(os_chain_spatial PRIVATE ole32 oscore)
   add_dependencies(os_chain_spatial osapo_test MockChildApo)
   add_test(NAME os_chain_spatial COMMAND os_chain_spatial $<TARGET_FILE:osapo_test>
            $<TARGET_FILE:MockChildApo> "{c1d0f0a0-1111-4b2b-9a10-0000aabbccdd}"
@@ -278,6 +279,11 @@ if(BUILD_APO AND BUILD_TESTING)
            $<TARGET_FILE:MockChildApo> "{c1d0f0a0-1111-4b2b-9a10-0000aabbccdd}"
            "${CMAKE_CURRENT_BINARY_DIR}/spatial-fallback-marker.txt"
            "${CMAKE_CURRENT_BINARY_DIR}/spatial-fallback-logs" fallback)
+  # A readable, valid set at the stream rate: the stage must load it and log "set file".
+  add_test(NAME os_chain_spatial_file COMMAND os_chain_spatial $<TARGET_FILE:osapo_test>
+           $<TARGET_FILE:MockChildApo> "{c1d0f0a0-1111-4b2b-9a10-0000aabbccdd}"
+           "${CMAKE_CURRENT_BINARY_DIR}/spatial-file-marker.txt"
+           "${CMAKE_CURRENT_BINARY_DIR}/spatial-file-logs" file)
 
   # The same sequences with the local stage engaged: the displaced effect still runs after our
   # stage, and the historical identity expectations still hold with the stage bypassed.
@@ -294,8 +300,9 @@ if(BUILD_APO AND BUILD_TESTING)
            $<TARGET_FILE:MockChildApo> "{c1d0f0a0-1111-4b2b-9a10-0000aabbccdd}"
            "${CMAKE_CURRENT_BINARY_DIR}/inplace-marker-engaged.txt" inplace engaged)
 
-  set_tests_properties(os_chain_spatial os_chain_spatial_fallback os_chain_host_engaged
-                       os_chain_edge_engaged os_chain_flags_engaged os_chain_inplace_engaged
+  set_tests_properties(os_chain_spatial os_chain_spatial_fallback os_chain_spatial_file
+                       os_chain_host_engaged os_chain_edge_engaged os_chain_flags_engaged
+                       os_chain_inplace_engaged
                        PROPERTIES ENVIRONMENT
                        "LIBRESPATIAL_LOG_DIR=${OS_TEST_LOG_DIR};ProgramData=${OS_TEST_PROGRAMDATA}")
 endif()
@@ -349,6 +356,7 @@ if(LIBRESPATIAL_ASAN)
     list(APPEND OS_ASAN_TESTS
          os_chain_unit os_chain_host os_chain_edge os_chain_flags os_chain_inplace
          os_apo_smoke os_hook_guard os_chain_spatial os_chain_spatial_fallback
+         os_chain_spatial_file
          os_chain_host_engaged os_chain_edge_engaged os_chain_flags_engaged
          os_chain_inplace_engaged os_aggregation)
   endif()

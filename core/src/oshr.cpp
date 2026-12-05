@@ -72,23 +72,105 @@ std::FILE* open_utf8(const std::string& path, const char* mode) {
 #endif
 }
 
-bool read_file(const std::string& path, std::vector<u8>* out) {
-    std::FILE* f = open_utf8(path, "rb");
-    if (f == nullptr) return false;
+// Reads the whole file and says why it could not. The APO log carries the reason into the live
+// trace, so a file that was never installed must not read like one that is damaged or refused
+// (docs/ARCHITECTURE.md section 7).
+OshrReadStatus load_set_file(const std::string& path, std::vector<u8>* out, OshrReadError* detail) {
+    *detail = OshrReadError{};
+#if defined(_WIN32)
+    const std::wstring wide_path = widen_utf8(path);
+    if (wide_path.empty()) {
+        detail->status = OshrReadStatus::NotFound;
+        return detail->status;
+    }
+    HANDLE handle = CreateFileW(wide_path.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const unsigned long code = GetLastError();
+        detail->win32 = code;
+        detail->status = (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
+                             ? OshrReadStatus::NotFound
+                             : (code == ERROR_ACCESS_DENIED ? OshrReadStatus::AccessDenied
+                                                            : OshrReadStatus::IoError);
+        return detail->status;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0 ||
+        size.QuadPart > static_cast<LONGLONG>(0x7FFFFFFF)) {
+        detail->win32 = GetLastError();
+        if (detail->win32 == 0) detail->win32 = ERROR_FILE_TOO_LARGE;
+        CloseHandle(handle);
+        detail->status = OshrReadStatus::IoError;
+        return detail->status;
+    }
+    out->assign(static_cast<usize>(size.QuadPart), 0);
+    DWORD got = 0;
+    const BOOL read_ok =
+        out->empty() ? TRUE : ReadFile(handle, out->data(), static_cast<DWORD>(out->size()), &got, nullptr);
+    const unsigned long read_code = read_ok ? 0ul : GetLastError();
+    CloseHandle(handle);
+    if (!read_ok) {
+        detail->win32 = read_code == 0 ? ERROR_READ_FAULT : read_code;
+        detail->status = OshrReadStatus::IoError;
+        return detail->status;
+    }
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        const int code = errno;
+        detail->win32 = static_cast<unsigned long>(code);
+        detail->status = (code == ENOENT || code == ENOTDIR)
+                             ? OshrReadStatus::NotFound
+                             : (code == EACCES || code == EPERM ? OshrReadStatus::AccessDenied
+                                                                : OshrReadStatus::IoError);
+        return detail->status;
+    }
     std::fseek(f, 0, SEEK_END);
     const long len = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
     if (len < 0) {
+        detail->win32 = static_cast<unsigned long>(errno);
         std::fclose(f);
-        return false;
+        detail->status = OshrReadStatus::IoError;
+        return detail->status;
     }
-    out->resize(static_cast<usize>(len));
+    out->assign(static_cast<usize>(len), 0);
     const usize got = out->empty() ? 0 : std::fread(out->data(), 1, out->size(), f);
     std::fclose(f);
-    return got == out->size();
+#endif
+    if (static_cast<usize>(got) != out->size()) {
+        detail->bytes_read = static_cast<usize>(got);
+        detail->bytes_expected = out->size();
+        detail->status = OshrReadStatus::ShortRead;
+        return detail->status;
+    }
+    detail->status = OshrReadStatus::Ok;
+    return detail->status;
 }
 
 }  // namespace
+
+std::string OshrReadMessage(const OshrReadError& detail) {
+    switch (detail.status) {
+        case OshrReadStatus::Ok:
+            return std::string();
+        case OshrReadStatus::NotFound:
+            return "oshr: set file not found";
+        case OshrReadStatus::AccessDenied:
+            return "oshr: set file access denied (win32 " + std::to_string(detail.win32) + ")";
+        case OshrReadStatus::IoError:
+            return "oshr: set file unreadable (win32 " + std::to_string(detail.win32) + ")";
+        case OshrReadStatus::ShortRead:
+            return "oshr: short read (" + std::to_string(detail.bytes_read) + " of " +
+                   std::to_string(detail.bytes_expected) + " bytes)";
+        case OshrReadStatus::BadHeader:
+            return "oshr: bad header";
+        case OshrReadStatus::BadPayload:
+            return "oshr: bad payload";
+    }
+    return "oshr: set file unreadable";
+}
 
 usize find_onset(const f32* hrirs, usize channels, usize ir_len, f32 threshold) {
     if (hrirs == nullptr || channels == 0 || ir_len == 0) return 0;
@@ -165,42 +247,50 @@ bool write_oshr(const std::string& path, const OshrSet& set, std::string* error)
     return true;
 }
 
-bool read_oshr(const std::string& path, OshrSet* out, std::string* error) {
-    auto fail = [&](const char* msg) {
+bool read_oshr(const std::string& path, OshrSet* out, std::string* error, OshrReadError* detail) {
+    OshrReadError local;
+    if (detail == nullptr) detail = &local;
+    *detail = OshrReadError{};
+    auto fail = [&](OshrReadStatus status, const char* msg) {
+        detail->status = status;
         if (error != nullptr) *error = msg;
         return false;
     };
-    if (out == nullptr) return fail("oshr: null output");
+    if (out == nullptr) return fail(OshrReadStatus::IoError, "oshr: null output");
 
     std::vector<u8> file;
-    if (!read_file(path, &file)) return fail("oshr: cannot read file");
-    if (file.size() < kHeaderBytes) return fail("oshr: truncated header");
+    const OshrReadStatus loaded = load_set_file(path, &file, detail);
+    if (loaded != OshrReadStatus::Ok) {
+        if (error != nullptr) *error = OshrReadMessage(*detail);
+        return false;
+    }
+    if (file.size() < kHeaderBytes) return fail(OshrReadStatus::BadHeader, "oshr: truncated header");
 
     usize off = 0;
     char magic[4] = {};
     std::memcpy(magic, file.data(), 4);
     off += 4;
-    if (std::memcmp(magic, kOshrMagic, 4) != 0) return fail("oshr: bad magic");
+    if (std::memcmp(magic, kOshrMagic, 4) != 0) return fail(OshrReadStatus::BadHeader, "oshr: bad magic");
 
     u16 version = 0, channels = 0, ir_len = 0, reserved = 0;
     u32 rate = 0, positions = 0, meta_len = 0, checksum = 0;
     if (!get(file, off, &version) || !get(file, off, &channels) || !get(file, off, &ir_len) ||
         !get(file, off, &reserved) || !get(file, off, &rate) || !get(file, off, &positions) ||
         !get(file, off, &meta_len) || !get(file, off, &checksum)) {
-        return fail("oshr: truncated header");
+        return fail(OshrReadStatus::BadHeader, "oshr: truncated header");
     }
-    if (version != kOshrVersion) return fail("oshr: unsupported version");
-    if (channels != 2) return fail("oshr: unsupported channel count");
-    if (ir_len == 0 || ir_len > kMaxTaps) return fail("oshr: ir_len out of range");
-    if (rate == 0) return fail("oshr: zero sample rate");
+    if (version != kOshrVersion) return fail(OshrReadStatus::BadHeader, "oshr: unsupported version");
+    if (channels != 2) return fail(OshrReadStatus::BadPayload, "oshr: unsupported channel count");
+    if (ir_len == 0 || ir_len > kMaxTaps) return fail(OshrReadStatus::BadPayload, "oshr: ir_len out of range");
+    if (rate == 0) return fail(OshrReadStatus::BadPayload, "oshr: zero sample rate");
 
     const usize per_position = 2 * sizeof(f32) + static_cast<usize>(channels) * ir_len * sizeof(f32);
     const usize payload_bytes = static_cast<usize>(positions) * per_position;
-    if (off + payload_bytes + meta_len != file.size()) return fail("oshr: size mismatch");
+    if (off + payload_bytes + meta_len != file.size()) return fail(OshrReadStatus::BadPayload, "oshr: size mismatch");
 
     u32 check = fnv1a(file.data() + off, payload_bytes);
     check = fnv1a(file.data() + off + payload_bytes, meta_len, check);
-    if (check != checksum) return fail("oshr: checksum mismatch");
+    if (check != checksum) return fail(OshrReadStatus::BadPayload, "oshr: checksum mismatch");
 
     out->sample_rate = rate;
     out->channels = channels;
@@ -211,7 +301,7 @@ bool read_oshr(const std::string& path, OshrSet* out, std::string* error) {
     for (u32 i = 0; i < positions; ++i) {
         OshrPosition pos;
         if (!get(file, off, &pos.azimuth_deg) || !get(file, off, &pos.elevation_deg)) {
-            return fail("oshr: truncated position");
+            return fail(OshrReadStatus::BadPayload, "oshr: truncated position");
         }
         pos.hrirs.resize(static_cast<usize>(channels) * ir_len);
         const usize bytes = pos.hrirs.size() * sizeof(f32);
@@ -220,7 +310,12 @@ bool read_oshr(const std::string& path, OshrSet* out, std::string* error) {
         out->positions.push_back(std::move(pos));
     }
     if (error != nullptr) error->clear();
+    detail->status = OshrReadStatus::Ok;
     return true;
+}
+
+bool read_oshr(const std::string& path, OshrSet* out, std::string* error) {
+    return read_oshr(path, out, error, nullptr);
 }
 
 }  // namespace os

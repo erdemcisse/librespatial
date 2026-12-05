@@ -348,6 +348,121 @@ void test_oshr_utf8_path() {
     check_true(!std::filesystem::exists(dir_path), "oshr utf8: cleanup", ec ? ec.message().c_str() : "");
 }
 
+// Part 2 of the live-run follow-up: the reader has to say which failure it hit, because the APO
+// log carries that string into the live trace (docs/ARCHITECTURE.md section 7).
+void test_oshr_read_errors() {
+    std::string err;
+    os::OshrSet set;
+    os::OshrReadError detail;
+
+    const std::string missing = "oshr-errors-missing.oshr";
+    std::remove(missing.c_str());
+    err.clear();
+    const bool absent = !os::read_oshr(missing, &set, &err, &detail);
+    check_true(absent, "oshr errors: a missing file is refused", absent ? "refused" : "ACCEPTED (bug)");
+    check_true(detail.status == os::OshrReadStatus::NotFound,
+               "oshr errors: a missing file reports NotFound", err.c_str());
+    check_true(err == "oshr: set file not found",
+               "oshr errors: the missing-file message says so", err.c_str());
+
+#if defined(_WIN32)
+    // An existing name the reader cannot open for reading: Win32 reports access denied (5). A
+    // directory without FILE_FLAG_BACKUP_SEMANTICS does exactly that, no DACL edits needed.
+    const std::string dir_path = "oshr-errors-directory";
+    std::error_code dir_ec;
+    std::filesystem::create_directory(dir_path, dir_ec);
+    err.clear();
+    const bool denied = !os::read_oshr(dir_path, &set, &err, &detail);
+    check_true(denied, "oshr errors: an unreadable target is refused", denied ? "refused" : "ACCEPTED (bug)");
+    check_true(detail.status == os::OshrReadStatus::AccessDenied,
+               "oshr errors: it reports AccessDenied", err.c_str());
+    check_true(detail.win32 == 5u, "oshr errors: AccessDenied carries the Win32 code", err.c_str());
+    check_true(err == "oshr: set file access denied (win32 5)",
+               "oshr errors: the denied message names the code", err.c_str());
+    std::filesystem::remove(dir_path, dir_ec);
+
+    // A live holder with no sharing: the open fails with a sharing violation (32), which is
+    // neither "not found" nor "denied" - it is an I/O failure and has to say so.
+    const std::string held_path = "oshr-errors-held.oshr";
+    HANDLE held = CreateFileW(L"oshr-errors-held.oshr", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check_true(held != INVALID_HANDLE_VALUE, "oshr errors: the exclusive holder opens", "");
+    if (held != INVALID_HANDLE_VALUE) {
+        err.clear();
+        const bool io_failed = !os::read_oshr(held_path, &set, &err, &detail);
+        check_true(io_failed, "oshr errors: a sharing violation is refused",
+                   io_failed ? "refused" : "ACCEPTED (bug)");
+        check_true(detail.status == os::OshrReadStatus::IoError,
+                   "oshr errors: it reports IoError", err.c_str());
+        check_true(detail.win32 == 32u, "oshr errors: IoError carries the Win32 code", err.c_str());
+        check_true(err == "oshr: set file unreadable (win32 32)",
+                   "oshr errors: the I/O message names the code", err.c_str());
+        CloseHandle(held);
+    }
+    std::remove(held_path.c_str());
+#endif
+
+    const std::string header_path = "oshr-errors-header.oshr";
+    // Longer than a header on purpose: this case is about the magic, not about truncation.
+    const char not_a_set[] = "NOPE0123456789abcdefghijklmnopqrstuvwxyz";
+    if (std::FILE* bad = std::fopen(header_path.c_str(), "wb")) {
+        std::fwrite(not_a_set, 1, sizeof(not_a_set) - 1, bad);
+        std::fclose(bad);
+    }
+    err.clear();
+    const bool bad_header = !os::read_oshr(header_path, &set, &err, &detail);
+    check_true(bad_header, "oshr errors: a file that is not a set is refused",
+               bad_header ? "refused" : "ACCEPTED (bug)");
+    check_true(detail.status == os::OshrReadStatus::BadHeader,
+               "oshr errors: it reports BadHeader", err.c_str());
+    check_true(err == "oshr: bad magic",
+               "oshr errors: the header message says what is wrong", err.c_str());
+    std::remove(header_path.c_str());
+
+    os::OshrSet source;
+    source.sample_rate = 48000;
+    source.ir_len = 64;
+    source.metadata_json = R"({"name":"synthetic","licence":"Apache-2.0","author":"test"})";
+    for (int p = 0; p < 2; ++p) {
+        os::OshrPosition pos;
+        pos.azimuth_deg = float(p * 30);
+        pos.hrirs.resize(2 * 64);
+        for (std::size_t i = 0; i < pos.hrirs.size(); ++i) pos.hrirs[i] = float(std::sin(0.1 * double(i + p)));
+        source.positions.push_back(std::move(pos));
+    }
+    const std::string payload_path = "oshr-errors-payload.oshr";
+    std::string write_error;
+    const bool wrote = os::write_oshr(payload_path, source, &write_error);
+    check_true(wrote, "oshr errors: the payload fixture writes", write_error.c_str());
+    if (wrote) {
+        if (std::FILE* f = std::fopen(payload_path.c_str(), "r+b")) {
+            std::fseek(f, 200, SEEK_SET);
+            const int byte = 0x7f;
+            std::fwrite(&byte, 1, 1, f);
+            std::fclose(f);
+        }
+        err.clear();
+        const bool corrupt = !os::read_oshr(payload_path, &set, &err, &detail);
+        check_true(corrupt, "oshr errors: a corrupted payload is refused",
+                   corrupt ? "refused" : "ACCEPTED (bug)");
+        check_true(detail.status == os::OshrReadStatus::BadPayload,
+                   "oshr errors: it reports BadPayload", err.c_str());
+        check_true(err == "oshr: checksum mismatch",
+                   "oshr errors: the payload message says what is wrong", err.c_str());
+        std::remove(payload_path.c_str());
+    }
+
+    // A real short read needs an I/O fault an offline test cannot provoke, so that branch is
+    // covered through the formatter it shares with the reader: status and both byte counts.
+    os::OshrReadError short_read;
+    short_read.status = os::OshrReadStatus::ShortRead;
+    short_read.bytes_read = 10;
+    short_read.bytes_expected = 64;
+    check_true(os::OshrReadMessage(short_read) == "oshr: short read (10 of 64 bytes)",
+               "oshr errors: the short-read message names both byte counts",
+               os::OshrReadMessage(short_read).c_str());
+}
+
 void test_onset() {
     constexpr size_t kCh = 2, kLen = 128;
     std::vector<float> ir(kCh * kLen, 0.0f);
@@ -392,6 +507,7 @@ int main(int argc, char** argv) {
     test_convolution_latency();
     test_oshr();
     test_oshr_utf8_path();
+    test_oshr_read_errors();
     test_onset();
     std::printf("== %d checks, %d failed ==\n", g_checks, g_failures);
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

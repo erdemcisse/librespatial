@@ -25,7 +25,9 @@ Do not restart, rewrite or reorganise. Extend what is there.
   the product, no new third-party dependency of any kind without the owner's written yes.
   Build-time tools may be pinned in the repo-local dotnet tool manifest (decision D1).
 - **Owner decisions D1-D8** in `docs/STATUS.md` are settled; do not reopen them without the owner.
-- **No git commit** unless the owner asks for one.
+- **Push after every finished pass.** The owner's standing instruction (2026-12-05): commit
+  and push each completed pass to `origin` on the current branch - no force-push, no side
+  branch, no PR unless asked.
 - **Both gates after every change**, and both must exit 0:
   `python tools/forbidden_terms.py .` and `python tools/licence_gate.py .`
 - **Evidence or it did not happen.** Every claim in `docs/STATUS.md` is a ledger row with the

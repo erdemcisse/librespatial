@@ -14,7 +14,8 @@
 //     a resume that starts from silence (R4).
 //
 // usage: os_chain_spatial <osapo_test.dll> <MockChildApo.dll> <child-clsid> <marker> <log-dir>
-//        <mode>   mode: engaged (mock child) | fallback (no child)
+//        <mode>   mode: engaged (mock child) | fallback (no child) | file (a set file at the stream
+//                 rate, written into a private product root)
 #include <windows.h>
 
 #include <audioenginebaseapo.h>
@@ -29,6 +30,8 @@
 #include <vector>
 
 #include "fake_media_type.h"
+#include "os/oshr.h"
+#include "os/procedural.h"
 
 namespace {
 
@@ -368,6 +371,10 @@ bool RunFallback(const std::wstring& apo_path, const std::wstring& log_path) {
     // built-in fallback (the test tree has no .oshr, so it must be the built-in one).
     Check(CountOccurrences(ReadText(log_path), "set built-in") >= 2,
           "log: the stage-active line names the HRIR set it runs on");
+    // A set file that is not installed is a normal state, not a read error: the line has to say
+    // so, or a live trace reads like a broken file when nothing was ever written.
+    Check(CountOccurrences(ReadText(log_path), "no set file installed for 44100 Hz") >= 1,
+          "log: a missing set file is named as an absent file, not as a read error");
 
     // Seven channels with the real 7.1 mask: the chain runs. The delay shows up as one silent
     // block, then the rendered audio.
@@ -377,6 +384,8 @@ bool RunFallback(const std::wstring& apo_path, const std::wstring& log_path) {
     seven_out.SetChannelMask(static_cast<DWORD>(kMask7_1));
     if (!host.Lock(seven_in, seven_out, 480)) return false;
     Check(host.Latency() == kStageLatency, "fallback: 7.1 engages the stage and reports 192 frames");
+    Check(CountOccurrences(ReadText(log_path), "no set file installed for 48000 Hz") >= 1,
+          "log: the 48 kHz line names the absent file too");
     const RunResult first = Run(host.rt, Dc(128, 8, 0.25f), 8);
     Check(first.all_zero, "fallback: 7.1 starts with the delay block");
     const RunResult second = Run(host.rt, Dc(128, 8, 0.25f), 8);
@@ -434,6 +443,32 @@ bool RunFallback(const std::wstring& apo_path, const std::wstring& log_path) {
     return true;
 }
 
+// A readable, valid set at the stream's rate: the stage has to load it and the log line has to
+// say the set came from a file rather than from the built-in fallback.
+bool RunFileSet(const std::wstring& apo_path, const std::wstring& log_path, bool wrote_set) {
+    Host host;
+    if (!host.Open(apo_path)) return false;
+    if (!host.Initialize()) return false;
+
+    Check(wrote_set, "file set: the fixture wrote a readable set at the stream rate");
+    FakeMediaType in_type(2, 48000, true);
+    FakeMediaType out_type(2, 48000, true);
+    if (!host.Lock(in_type, out_type, 480)) return false;
+    Check(host.Latency() == kStageLatency, "file set: the stage engages at the stream rate");
+    const RunResult delay = Run(host.rt, Dc(128, 2, 0.25f), 2);
+    Check(delay.frames_ok && delay.all_zero, "file set: the delay block is silence");
+    const RunResult rendered = Run(host.rt, Dc(128, 2, 0.25f), 2);
+    Check(rendered.frames_ok && AnyNonZero(rendered), "file set: the loaded set renders");
+    host.Unlock();
+
+    const std::string log = ReadText(log_path);
+    Check(CountOccurrences(log, "set file") >= 1,
+          "file set: the stage-active line says the set came from a file");
+    Check(CountOccurrences(log, "set built-in") == 0,
+          "file set: the built-in set is not used when a readable set exists");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -458,7 +493,26 @@ int main(int argc, char** argv) {
     // Read once by the DLL on its first log line: set before the module loads.
     SetEnvironmentVariableW(L"LIBRESPATIAL_LOG_DIR", log_dir.c_str());
     SetEnvironmentVariableW(L"LIBRESPATIAL_MOCK_MARKER", marker_path.c_str());
-    if (mode == "fallback") {
+    bool wrote_set = false;
+    if (mode == "file") {
+        // The product root is read from ProgramData, so aim it at this test's own tree and put a
+        // valid set there. Nothing under the real product root is touched.
+        const std::wstring program_data = log_dir + L"\\programdata";
+        const std::wstring product_root = program_data + L"\\LibreSpatial";
+        const std::wstring hrtf_dir = product_root + L"\\hrtf";
+        CreateDirectoryW(program_data.c_str(), nullptr);
+        CreateDirectoryW(product_root.c_str(), nullptr);
+        CreateDirectoryW(hrtf_dir.c_str(), nullptr);
+        SetEnvironmentVariableW(L"ProgramData", program_data.c_str());
+        SetEnvironmentVariableW(L"LIBRESPATIAL_CHILD_CLSID",
+                                L"{00000000-0000-0000-0000-000000000000}");
+        SetEnvironmentVariableW(L"LIBRESPATIAL_CHILD_DLL", L"C:\\librespatial-test-no-such.dll");
+        const std::string set_path =
+            std::string(argv[5]) + "\\programdata\\LibreSpatial\\hrtf\\procedural-48000.oshr";
+        std::string write_error;
+        wrote_set = os::write_oshr(set_path, os::make_procedural_set(48000), &write_error);
+        if (!wrote_set) std::printf("FAIL set fixture: %s\n", write_error.c_str());
+    } else if (mode == "fallback") {
         SetEnvironmentVariableW(L"LIBRESPATIAL_CHILD_CLSID",
                                 L"{00000000-0000-0000-0000-000000000000}");
         SetEnvironmentVariableW(L"LIBRESPATIAL_CHILD_DLL", L"C:\\librespatial-test-no-such.dll");
@@ -479,6 +533,8 @@ int main(int argc, char** argv) {
     bool ok = false;
     if (mode == "engaged") {
         ok = RunEngaged(apo_path);
+    } else if (mode == "file") {
+        ok = RunFileSet(apo_path, log_path, wrote_set);
     } else {
         ok = RunFallback(apo_path, log_path);
     }

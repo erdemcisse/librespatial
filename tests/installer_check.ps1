@@ -553,6 +553,9 @@ $i5ApoDir = Join-Path $sandboxRoot 'verify-apo'
 $i5Elsewhere = Join-Path $sandboxRoot 'verify-elsewhere'
 [void][System.IO.Directory]::CreateDirectory($i5ApoDir)
 [void][System.IO.Directory]::CreateDirectory($i5Elsewhere)
+# Verify also proves the service may read the folder; a temp folder under the user profile grants
+# no reader group by inheritance, so the fixture grants the same ACE the installer would.
+& icacls.exe $i5Elsewhere /grant ('*' + $LocalServiceSid + ':(OI)(CI)(RX)') | Out-Null
 $i5DllName = 'LibreSpatialApo-1.2.3.4.dll'
 $i5ElsewhereDll = Join-Path $i5Elsewhere $i5DllName
 [System.IO.File]::WriteAllText($i5ElsewhereDll, 'offline stub')
@@ -582,7 +585,44 @@ try { Invoke-Verify -ClsidArg $repointClsid } catch { $i5MissingError = $_.Excep
 Expect 'verify reports a recorded dll path that is missing' ($i5MissingError -like '*nested*') 'True'
 $ProductKey = $i5SavedKey
 $ApoDir = $i5SavedApo
+
+# 13c verify has to prove that audiodg can open the registered DLL, not only that it exists.
+# Live rows 444-446: the engine silently skipped a module the service could not read, and a
+# folder narrowed to SYSTEM and Administrators is exactly what a failed apply leaves behind.
+$i7Folder = Join-Path $sandboxRoot 'verify-service-read'
+[void][System.IO.Directory]::CreateDirectory($i7Folder)
+$i7Dll = Join-Path $i7Folder $i5DllName
+[System.IO.File]::WriteAllText($i7Dll, 'offline stub')
+$i7UserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+& icacls.exe $i7Folder /inheritance:r | Out-Null
+& icacls.exe $i7Folder /grant:r ('*S-1-5-18:(OI)(CI)F') ('*S-1-5-32-544:(OI)(CI)F') ('*' + $i7UserSid + ':(OI)(CI)F') | Out-Null
+$i7Denied = Get-ServiceFolderRead -Path $i7Folder
+Expect 'a folder only SYSTEM and administrators may read is not readable for LOCAL SERVICE' ([bool]$i7Denied.Ok) 'False'
+& icacls.exe $i7Folder /grant ('*' + $LocalServiceSid + ':(OI)(CI)(RX)') | Out-Null
+$i7Allowed = Get-ServiceFolderRead -Path $i7Folder
+Expect 'the installer grant gives the folder a read entry for LOCAL SERVICE' ([bool]$i7Allowed.Ok) 'True'
+$i7SavedKey = $ProductKey
+$i7RecordText = Format-OriginalRecord -SlotName 'MFX' -Displaced '{2222}' -BackupPath 'C:\ProgramData\LibreSpatial\backup\i7\1' -DllName $i5DllName -FxKey 'HKLM:\X\FxProperties'
+$i7Records = New-Object 'System.Collections.Specialized.OrderedDictionary'
+$i7Records[$repointKey] = $i7RecordText
+function Get-OriginalRecords { return $i7Records }
+$ProductKey = $i5Key
+$i7Sub = $i5Key.Substring(5).TrimStart('\')
+$i7Handle = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($i7Sub, $true)
+$i7Handle.SetValue('ApoDllPath', $i7Dll, [Microsoft.Win32.RegistryValueKind]::String)
+$i7Handle.Close()
+# the folder is readable now, so the verify has to pass
+$i7VerifyError = ''
+try { Invoke-Verify -ClsidArg $repointClsid } catch { $i7VerifyError = $_.Exception.Message }
+Expect 'verify passes when the service can read the registered dll' $i7VerifyError ''
+# and with the grant taken away again it has to fail, naming the service
+& icacls.exe $i7Folder /remove:g ('*' + $LocalServiceSid) | Out-Null
+$i7VerifyDenied = ''
+try { Invoke-Verify -ClsidArg $repointClsid } catch { $i7VerifyDenied = $_.Exception.Message }
+Expect 'verify fails when the service cannot read the registered dll' ($i7VerifyDenied -like '*local service cannot read*') 'True'
+$ProductKey = $i7SavedKey
 Remove-Item -LiteralPath $i5Key -Recurse -Force -ErrorAction SilentlyContinue
+
 
 $i6PriorDllName = 'LibreSpatialApo-1.0.0.0.dll'
 $i6PriorDllPath = 'C:\Program Files\LibreSpatial\apo\LibreSpatialApo-1.0.0.0.dll'
@@ -908,9 +948,11 @@ $z1GrantText = (Get-Command Grant-ServiceFolderRead).Definition
 Expect 'the apo grant names LOCAL SERVICE by SID' ($z1GrantText.Contains('$LocalServiceSid')) 'True'
 Expect 'the apo grant is read and execute, inherited by files and folders' (($z1GrantText.Contains("'ReadAndExecute'")) -and ($z1GrantText.Contains("'ContainerInherit,ObjectInherit'"))) 'True'
 $z1UndoText = (Get-Command Undo-Journal).Definition
-Expect 'a rolled-back apply puts the apo ACL back' (($z1UndoText.Contains("'acl'")) -and ($z1UndoText.Contains('Set-FolderAclSddl'))) 'True'
+Expect 'a rolled-back apply puts the apo ACL back' (($z1UndoText.Contains("'acl'")) -and ($z1UndoText.Contains('Restore-AclRecord'))) 'True'
 $z1RestoreText = (Get-Command Invoke-RestoreOne).Definition
 Expect 'restore puts the recorded apo ACL back' ($z1RestoreText.Contains('apo-acl.sddl')) 'True'
+Expect 'rollback says when a journal has no child record (older backup)' ($z1UndoText.Contains('older backup')) 'True'
+Expect 'restore says when a backup has no child record (older backup)' ($z1RestoreText.Contains('older backup')) 'True'
 # The registry provider's New-Item under HKLM\SOFTWARE is refused on the owner's machine even
 # elevated ("Requested registry access is not allowed", live 2026-12-04), while the registry
 # API's CreateSubKey works there; Apply has to create the product key through the API.
@@ -978,6 +1020,246 @@ Expect 'rollback keeps a product key it did not create' $z2KeepCount 0
 Expect 'a product key that existed stays after rollback' $z2StillThere 'True'
 Expect 'rollback deletes a product key the install created' $z2DeleteCount 1
 Remove-Item -LiteralPath $z2Product -Recurse -Force -ErrorAction SilentlyContinue
+
+# 11 a failed Apply used to come back with the apo folder's auto-inherited flag dropped and an
+# orphan LOCAL SERVICE entry left on the DLL it had installed (rows 495, 506). The probe mimics
+# the live shape: a folder that inherits from a parent, a file inside it, the installer's own
+# grant, then the installer's own rollback path.
+$z3Parent = Join-Path $sandboxRoot 'acl-parent'
+[void][System.IO.Directory]::CreateDirectory($z3Parent)
+$z3ParentAcl = Get-Acl -LiteralPath $z3Parent
+# protected parent, with the entries it inherited kept as explicit copies, so children inherit
+# (D:AI) and this probe can still write below it without elevation
+$z3ParentAcl.SetAccessRuleProtection($true, $true)
+Set-Acl -LiteralPath $z3Parent -AclObject $z3ParentAcl
+$z3Dir = Join-Path $z3Parent 'apo'
+[void][System.IO.Directory]::CreateDirectory($z3Dir)
+$z3Child = Join-Path $z3Dir 'LibreSpatialApo-0.0.0.dll'
+[void][System.IO.File]::WriteAllText($z3Child, 'probe')
+$z3FolderBefore = Get-FolderAclSddl -Path $z3Dir
+$z3ChildBefore = (Get-Acl -LiteralPath $z3Child).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+$z3Inherited = 'no'
+if (($z3FolderBefore.Contains('D:AI')) -or ($z3FolderBefore.Contains('D:PAI'))) { $z3Inherited = 'yes' }
+Expect 'the probe folder inherits from its parent (D:AI or D:PAI)' $z3Inherited 'yes'
+$z3Err = ''
+try { Grant-ServiceFolderRead -Path $z3Dir } catch { $z3Err = $_.Exception.Message }
+Expect 'the probe grant runs' $z3Err ''
+$z3Journal = New-Object System.Collections.ArrayList
+[void]$z3Journal.Add(@{ Kind = 'productkey'; Value = 'present' })
+[void]$z3Journal.Add(@{ Kind = 'acl'; Path = $z3Dir; Sddl = $z3FolderBefore })
+$z3UndoErr = ''
+try { Undo-Journal -Journal $z3Journal } catch { $z3UndoErr = $_.Exception.Message }
+Expect 'the probe rollback runs' $z3UndoErr ''
+Expect 'rollback gives the apo folder back byte for byte (control flags included)' (Get-FolderAclSddl -Path $z3Dir) $z3FolderBefore
+Expect 'rollback gives the apo folder file back byte for byte' ((Get-Acl -LiteralPath $z3Child).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)) $z3ChildBefore
+
+# the other half of the defect: Apply recorded the folder after Initialize-ProductFolders had
+# narrowed it, so rollback put back the narrowed ACL instead of the one that was there before.
+# Apply now records before the narrowing, children included, and the probe follows that order.
+function Assert-AdminFolderOwner { param([string]$Path, [string]$OwnerSid = '') }
+$z4Base = Join-Path $sandboxRoot 'record-order'
+[void][System.IO.Directory]::CreateDirectory($z4Base)
+$z4BaseAcl = Get-Acl -LiteralPath $z4Base
+$z4BaseAcl.SetAccessRuleProtection($true, $true)
+Set-Acl -LiteralPath $z4Base -AclObject $z4BaseAcl
+$z4Root = Join-Path $z4Base 'product'
+[void][System.IO.Directory]::CreateDirectory($z4Root)
+$z4Child = Join-Path $z4Root 'marker.txt'
+[void][System.IO.File]::WriteAllText($z4Child, 'probe')
+$z4Record = Get-AclRecord -Path $z4Root
+$z4ChildBefore = (Get-Acl -LiteralPath $z4Child).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+Initialize-ProductFolders -Root $z4Root -Backup (Join-Path $z4Base 'backup') -Apo (Join-Path $z4Base 'apo')
+$z4Narrowed = Get-FolderAclSddl -Path $z4Root
+Expect 'the folder is auto-inherited before the installer narrows it' ($z4Record.Sddl.Contains('D:AI')) 'True'
+Expect 'the installer narrows the folder to a protected ACL' ($z4Narrowed.Contains('D:P')) 'True'
+Expect 'the record taken before the narrowing keeps the child' ([int]$z4Record.Children.Count) 1
+$z4Journal = New-Object System.Collections.ArrayList
+[void]$z4Journal.Add(@{ Kind = 'productkey'; Value = 'present' })
+[void]$z4Journal.Add(@{ Kind = 'acl'; Path = $z4Root; Sddl = $z4Record.Sddl; Children = $z4Record.Children })
+$z4UndoErr = ''
+try { Undo-Journal -Journal $z4Journal } catch { $z4UndoErr = $_.Exception.Message }
+Expect 'the record-order rollback runs' $z4UndoErr ''
+Expect 'rollback returns the folder to the ACL it had before the install' (Get-FolderAclSddl -Path $z4Root) $z4Record.Sddl
+Expect 'rollback returns the recorded child to its own ACL' ((Get-Acl -LiteralPath $z4Child).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)) $z4ChildBefore
+
+# 11c a failed Apply has to leave the product folders byte-exact whatever point it fails at: the
+# live run failed twice after the LOCAL SERVICE grant (rows 495, 506). The probe drives the
+# installer's own Invoke-Apply on sandboxed folders and an HKCU slot key. Only the pieces that
+# would touch the machine are replaced (COM registration through regsvr32, the registry export
+# of an HKLM slot key, the product key deletion); the journal, the ACL record and the rollback
+# are the shipped code.
+$z5Base = Join-Path $sandboxRoot 'apply-failure'
+[void][System.IO.Directory]::CreateDirectory($z5Base)
+$z5BaseAcl = Get-Acl -LiteralPath $z5Base
+$z5BaseAcl.SetAccessRuleProtection($true, $true)
+Set-Acl -LiteralPath $z5Base -AclObject $z5BaseAcl
+$z5Source = Join-Path $z5Base 'LibreSpatialApo.dll'
+[void][System.IO.File]::WriteAllText($z5Source, 'probe payload')
+$z5ExpectedDll = Get-InstalledDllName -Source $z5Source
+$z5Saved = @{ ProgramDataRoot = $ProgramDataRoot; ApoDir = $ApoDir; BackupRootDefault = $BackupRootDefault; ConfigDir = $ConfigDir; ConfigPath = $ConfigPath; LogDir = $LogDir; ProductKey = $ProductKey; ProductKeyName = $ProductKeyName; ProductSubKey = $ProductSubKey }
+$script:z5FxKey = ''
+$script:z5Guid = ''
+$script:z5SlotCalls = 0
+$script:z6LockPath = ''
+$script:z6Handle = $null
+function Register-InstalledDll { param([string]$Path) return $Path }
+function Unregister-ApoDll { param([string]$InstallDir, [string]$DllName) return 'unregistered' }
+function Save-Backup {
+    param([string]$Root, [string]$DeviceKey, [string]$FxKey, [string]$SlotName, $SlotValues, [bool]$ModePresent = $true, [bool]$ProductKeyPresent = $true)
+    $path = New-BackupPath -Root $Root -DeviceKey $DeviceKey
+    [void][System.IO.Directory]::CreateDirectory($path)
+    return $path
+}
+# The real preparation protects the folders and hands them to SYSTEM and Administrators alone.
+# Writing that back needs a privilege an unelevated probe does not hold (measured: a protected
+# DACL makes Set-Acl ask for SeSecurityPrivilege), so this copy keeps the inherited DACL and adds
+# the current user's entry. The grant, the DLL copy and the rollback below are the shipped code;
+# the protected-DACL restore path is covered by the record-order probe above.
+function Initialize-ProductFolders {
+    param([string]$Root, [string]$Backup, [string]$Apo)
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($folder in @($Root, $Backup, $Apo)) {
+        [void][System.IO.Directory]::CreateDirectory($folder)
+        $widened = Get-Acl -LiteralPath $folder
+        $widened.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+        Set-Acl -LiteralPath $folder -AclObject $widened
+    }
+}
+function Get-Endpoints {
+    return @((New-Object psobject -Property @{ Id = $script:z5Guid; Guid = $script:z5Guid; Name = 'probe'; Default = $true; FxKey = $script:z5FxKey }))
+}
+function Write-SlotValue {
+    param([string]$FxKey, [string]$Name, [string]$Clsid)
+    $script:z5SlotCalls = $script:z5SlotCalls + 1
+    if ($script:z6LockPath -ne '') {
+        $script:z6Handle = [System.IO.File]::Open($script:z6LockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    }
+    throw 'probe: the slot write failed after the dll copy'
+}
+function New-ApplyProbeCase {
+    param([string]$Name)
+    $base = Join-Path $z5Base $Name
+    [void][System.IO.Directory]::CreateDirectory($base)
+    $root = Join-Path $base 'LibreSpatial'
+    [void][System.IO.Directory]::CreateDirectory($root)
+    $apo = Join-Path $root 'apo'
+    [void][System.IO.Directory]::CreateDirectory($apo)
+    $fxKey = 'HKCU:\Software\LibreSpatialProbe-' + [guid]::NewGuid().ToString('N') + '\FxProperties'
+    [void](New-Item -Path $fxKey -Force)
+    Set-ItemProperty -LiteralPath $fxKey -Name (Get-SlotValueName -SlotName 'EFX') -Value '{11111111-2222-3333-4444-555555555555}'
+    $product = 'HKCU:\Software\LibreSpatialProbe-' + [guid]::NewGuid().ToString('N')
+    [void](New-Item -Path $product -Force)
+    $script:z5FxKey = $fxKey
+    $script:z5Guid = '{' + [guid]::NewGuid().ToString() + '}'
+    $script:ProgramDataRoot = $root
+    $script:ApoDir = $apo
+    $script:BackupRootDefault = Join-Path $base 'backup'
+    $script:ConfigDir = Join-Path $root 'config'
+    $script:ConfigPath = Join-Path $script:ConfigDir 'config.json'
+    $script:LogDir = Join-Path $root 'logs'
+    $script:ProductKey = $product
+    $script:ProductKeyName = ('HKCU\' + (ConvertTo-RegSubPath -Path $product))
+    $script:ProductSubKey = (ConvertTo-RegSubPath -Path $product)
+    return (New-Object psobject -Property @{ Base = $base; Root = $root; Apo = $apo; Product = $product; FxKey = $fxKey; Guid = $script:z5Guid })
+}
+function Restore-ApplyProbeGlobals {
+    $script:ProgramDataRoot = $z5Saved.ProgramDataRoot
+    $script:ApoDir = $z5Saved.ApoDir
+    $script:BackupRootDefault = $z5Saved.BackupRootDefault
+    $script:ConfigDir = $z5Saved.ConfigDir
+    $script:ConfigPath = $z5Saved.ConfigPath
+    $script:LogDir = $z5Saved.LogDir
+    $script:ProductKey = $z5Saved.ProductKey
+    $script:ProductKeyName = $z5Saved.ProductKeyName
+    $script:ProductSubKey = $z5Saved.ProductSubKey
+}
+function Get-SddlOf {
+    param([string]$Path)
+    return (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+}
+
+# case A: Apply fails after the grant, before the DLL copy
+$z5CaseA = New-ApplyProbeCase -Name 'before-copy'
+$z5OwnFile = Join-Path $z5CaseA.Apo 'keep-me.txt'
+[void][System.IO.File]::WriteAllText($z5OwnFile, 'kept')
+$z5FolderA = Get-FolderAclSddl -Path $z5CaseA.Apo
+$z5ChildA = Get-SddlOf -Path $z5OwnFile
+$z5ErrA = ''
+$z5ExitA = -1
+try {
+    $z5ExitA = Invoke-Apply -EndpointGuidArg $z5CaseA.Guid -SlotArg 'EFX' -DllPathArg (Join-Path $z5CaseA.Base 'missing.dll') -ApplyArg -NoRestartArg -IsAdminArg $true
+} catch { $z5ErrA = $_.Exception.Message }
+Restore-ApplyProbeGlobals
+Expect 'apply fails at the requested point, before the dll copy' $z5ErrA ''
+Expect 'a failed apply before the dll copy reports failure' $z5ExitA 1
+Expect 'the apo folder is byte-exact after a failure before the dll copy' (Get-FolderAclSddl -Path $z5CaseA.Apo) $z5FolderA
+Expect 'the file in the apo folder is byte-exact after a failure before the dll copy' (Get-SddlOf -Path $z5OwnFile) $z5ChildA
+Expect 'no dll is copied when apply fails before the copy' ([System.IO.File]::Exists((Join-Path $z5CaseA.Apo $z5ExpectedDll))) 'False'
+Remove-Item -LiteralPath $z5CaseA.FxKey -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $z5CaseA.Product -Recurse -Force -ErrorAction SilentlyContinue
+
+# case B: Apply fails after the DLL copy - the DLL it created goes, the folder comes back
+$z5CaseB = New-ApplyProbeCase -Name 'after-copy'
+$z5FolderB = Get-FolderAclSddl -Path $z5CaseB.Apo
+$z5CallsBefore = $script:z5SlotCalls
+$z5ErrB = ''
+$z5ExitB = -1
+try {
+    $z5ExitB = Invoke-Apply -EndpointGuidArg $z5CaseB.Guid -SlotArg 'EFX' -DllPathArg $z5Source -ApplyArg -NoRestartArg -IsAdminArg $true
+} catch { $z5ErrB = $_.Exception.Message }
+Restore-ApplyProbeGlobals
+Expect 'apply fails at the requested point, after the dll copy' $z5ErrB ''
+Expect 'a failed apply after the dll copy reports failure' $z5ExitB 1
+Expect 'apply reached the slot write, so the dll was copied before the failure' ($script:z5SlotCalls - $z5CallsBefore) 1
+Expect 'a dll the install created is deleted by rollback' ([System.IO.File]::Exists((Join-Path $z5CaseB.Apo $z5ExpectedDll))) 'False'
+Expect 'the apo folder is byte-exact after a failure after the dll copy' (Get-FolderAclSddl -Path $z5CaseB.Apo) $z5FolderB
+Remove-Item -LiteralPath $z5CaseB.FxKey -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $z5CaseB.Product -Recurse -Force -ErrorAction SilentlyContinue
+
+# case B2: the DLL was already there - rollback keeps it and puts its own ACL back
+$z5CaseC = New-ApplyProbeCase -Name 'after-copy-existing'
+$z5Existing = Join-Path $z5CaseC.Apo $z5ExpectedDll
+[void][System.IO.File]::WriteAllText($z5Existing, 'previous build')
+$z5FolderC = Get-FolderAclSddl -Path $z5CaseC.Apo
+$z5DllC = Get-PathAclSddl -Path $z5Existing
+$z5ExitC = -1
+$z5ErrC = ''
+try {
+    $z5ExitC = Invoke-Apply -EndpointGuidArg $z5CaseC.Guid -SlotArg 'EFX' -DllPathArg $z5Source -ApplyArg -NoRestartArg -IsAdminArg $true
+} catch { $z5ErrC = $_.Exception.Message }
+Restore-ApplyProbeGlobals
+Expect 'apply fails after the dll copy over an existing dll' $z5ErrC ''
+Expect 'a failed apply over an existing dll reports failure' $z5ExitC 1
+Expect 'a dll that existed before the install is kept by rollback' ([System.IO.File]::Exists($z5Existing)) 'True'
+Expect 'a dll that existed before the install gets its own acl back' (Get-PathAclSddl -Path $z5Existing) $z5DllC
+Expect 'the apo folder is byte-exact after a failure over an existing dll' (Get-FolderAclSddl -Path $z5CaseC.Apo) $z5FolderC
+Remove-Item -LiteralPath $z5CaseC.FxKey -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $z5CaseC.Product -Recurse -Force -ErrorAction SilentlyContinue
+
+# case B3: the DLL cannot be deleted (another process still holds it) - the LOCAL SERVICE entry
+# still has to go, so the apo folder is not left with an effect nobody can remove
+$z5CaseD = New-ApplyProbeCase -Name 'after-copy-locked'
+$z5Locked = Join-Path $z5CaseD.Apo $z5ExpectedDll
+$z5FolderD = Get-FolderAclSddl -Path $z5CaseD.Apo
+$script:z6LockPath = $z5Locked
+$z5ExitD = -1
+$z5ErrD = ''
+try {
+    $z5ExitD = Invoke-Apply -EndpointGuidArg $z5CaseD.Guid -SlotArg 'EFX' -DllPathArg $z5Source -ApplyArg -NoRestartArg -IsAdminArg $true
+} catch { $z5ErrD = $_.Exception.Message }
+$script:z6LockPath = ''
+Expect 'apply fails after the dll copy when the dll is held open' $z5ErrD ''
+Expect 'a failed apply over a held dll reports failure' $z5ExitD 1
+Expect 'a held dll is left in place' ([System.IO.File]::Exists($z5Locked)) 'True'
+if ([System.IO.File]::Exists($z5Locked)) {
+    $z5LockedSddl = Get-PathAclSddl -Path $z5Locked
+    Expect 'a held dll keeps no LOCAL SERVICE entry' ($z5LockedSddl.Contains(';;;LS)') -or $z5LockedSddl.Contains(';;;S-1-5-19)')) 'False'
+}
+if ($null -ne $script:z6Handle) { $script:z6Handle.Close(); $script:z6Handle = $null }
+Restore-ApplyProbeGlobals
+Expect 'the apo folder is byte-exact after a failure over a held dll' (Get-FolderAclSddl -Path $z5CaseD.Apo) $z5FolderD
+Remove-Item -LiteralPath $z5CaseD.FxKey -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $z5CaseD.Product -Recurse -Force -ErrorAction SilentlyContinue
 
 Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures -gt 0) {

@@ -57,7 +57,7 @@ std::string NarrowPath(const std::wstring& path) {
 }
 
 // The set the APO looks for before it falls back to the built-in one:
-// %ProgramData%\LibreSpatial\hrtf\procedural-<rate>.oshr (docs/ARCHITECTURE.md section 4).
+// %ProgramData%\LibreSpatial\hrtf\procedural-<rate>.oshr (docs/ARCHITECTURE.md section 7).
 std::wstring HrtfPathFor(std::uint32_t rate) {
     const std::wstring root = detail::ProgramDataRoot();
     if (root.empty()) return std::wstring();
@@ -928,11 +928,12 @@ bool ChainApo::PrepareStage(Rtsession& session, std::string* why) {
     // the rate the engine negotiated.
     os::OshrSet set;
     std::string set_error;
+    os::OshrReadError read_error;
     bool loaded = false;
     const std::string path = NarrowPath(HrtfPathFor(session.sample_rate));
     if (path.empty()) {
         set_error = "no ProgramData path";
-    } else if (os::read_oshr(path, &set, &set_error)) {
+    } else if (os::read_oshr(path, &set, &set_error, &read_error)) {
         loaded = set.sample_rate == session.sample_rate;
         if (!loaded) set_error = "file rate " + std::to_string(set.sample_rate);
     }
@@ -945,7 +946,16 @@ bool ChainApo::PrepareStage(Rtsession& session, std::string* why) {
 
     if (!loaded) {
         set = os::make_procedural_set(session.sample_rate);
-        session.hrir_set = "built-in (" + (set_error.empty() ? std::string("no file") : set_error) + ")";
+        // v1.0 installs no set file, so an absent file is the normal state and says so; only a
+        // file that exists but cannot be read carries its own status into the log.
+        std::string reason = set_error;
+        if (read_error.status == os::OshrReadStatus::NotFound) {
+            reason = "no set file installed for " + std::to_string(session.sample_rate) + " Hz";
+        } else if (read_error.status == os::OshrReadStatus::AccessDenied) {
+            reason = "set file denied (win32 " + std::to_string(read_error.win32) + ")";
+        }
+        session.hrir_set =
+            "built-in (" + (reason.empty() ? std::string("no file") : reason) + ")";
     } else {
         session.hrir_set = "file";
     }
