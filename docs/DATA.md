@@ -22,6 +22,15 @@ attribution-only**; share-alike and unclear sets are opt-in at most.
 Format conversion (resampling, onset removal, `.oshr` container) is done by
 `tools/hrtf-convert.py`; converted SADIE files remain Apache-2.0 and ship with the NOTICE.
 
+**KEMAR mirroring.** Each KEMAR file holds **one** ear, and the file name's azimuth is degrees to the
+**right** of the head - the set's own documentation says "for the HRTF responses for a source 45
+degrees to the right of the head at 0 degrees elevation, use ``L0e045a.dat'' for the left ear and
+``L0e315a.dat'' for the right ear", and the FAQ states the identity "the left ear response at
+azimuth theta would be equal to the right ear response at azimuth 360 - theta". The converter
+therefore builds the right ear of azimuth a from the left ear of (360 - a) mod 360, takes **one**
+onset lag over the finished pair (a per-ear lag would cancel the ITD), and records both steps in the
+converted file's metadata; the dataset's licence and attribution are unchanged by the conversion.
+
 ## Headphone correction data
 
 AutoEq is MIT **as code**, but its measurements originate from oratory1990, crinacle,

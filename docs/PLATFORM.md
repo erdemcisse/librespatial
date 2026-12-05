@@ -28,6 +28,9 @@ chain, an `FxProperties` subkey.
 Rules the code relies on:
 
 - If any of `,5`, `,6`, `,7` is present, the legacy `,1` and `,2` values are ignored by the engine.
+- `,5`, `,6` and `,7` each hold one CLSID as a string; the composite keys `,13`-`,15` are the
+  multi-string lists. This endpoint's `,5` was `REG_SZ` before any install (STATUS row 431). Source:
+  the `PKEY_FX_StreamEffectClsid` and `PKEY_CompositeFX_StreamEffectClsid` property pages.
 - Placement: SFX is per-stream and pre-mix (the only stage allowed to change the channel count);
   MFX is post-mix per mode; EFX is post-mix, after sample-rate conversion, before the limiter.
 - `audiosrv` reads these values when it (re)builds the chain. `Restart-Service audiosrv` is the
@@ -198,7 +201,7 @@ audiodg cannot read `C:\Users\*`.
 
 | Contract | Today | Owner |
 | --- | --- | --- |
-| Path `config\config.json` | the APO reads `%ProgramData%\LibreSpatial\config.json` (`ConfigPath` in `apo/src/chain_apo.cpp`; `apo/README.md` describes the same path) | WP8 |
+| Path `config\config.json` | fixed 2026-12-04: the APO reads `%ProgramData%\LibreSpatial\config\config.json` (`ConfigPath`, `apo/src/chain_apo.cpp:106-113`; `apo/README.md` describes the same path) | WP8 |
 | Read with delete sharing | `std::ifstream`, which does not share delete access | WP8 |
 | Last-write time recorded only after a successful parse | `PollConfig` records it before opening the file, so a failed open or parse loses that change until the file is written again | WP8 |
 | Installer creates the file only when absent, `bypass: false`, two keys | rewritten on every Apply with `bypass: true` and updater fields; Users get modify on the whole tree | WP2 |

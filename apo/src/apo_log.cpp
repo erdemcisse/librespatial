@@ -199,5 +199,19 @@ void LogLine(const wchar_t* format, ...) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+ScopedTrace::ScopedTrace(const wchar_t* method, const void* object)
+    : method_(method), object_(object) {
+    LogLine(L"> %s this=%p tid=%lu", method_, object_,
+            static_cast<unsigned long>(GetCurrentThreadId()));
+}
+
+ScopedTrace::~ScopedTrace() {
+    LogLine(L"< %s hr=0x%08lX refs=%ld", method_, static_cast<unsigned long>(hr_), refs_);
+}
+
+void ScopedTrace::SetHr(long hr) const { hr_ = hr; }
+
+void ScopedTrace::SetRefs(long refs) const { refs_ = refs; }
+
 }  // namespace detail
 }  // namespace librespatial

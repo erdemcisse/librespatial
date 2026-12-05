@@ -25,7 +25,9 @@
 
 #include "child_chain.h"
 #include "os/biquad.h"
+#include "os/chain.h"
 #include "os/convolution.h"
+#include "reblock.h"
 
 namespace librespatial {
 
@@ -38,6 +40,11 @@ inline constexpr UINT32 kBufferSilent = 1;
 // 128-frame lock), so the buffers are sized for a generous maximum instead of that promise:
 // 2048 frames is a 10 ms period at 96 kHz with margin, and 8 channels at 96 kHz stay under 128 KiB.
 inline constexpr std::uint32_t kChildBufferFrames = 2048;
+
+// What our own stage adds once the M2 chain is engaged: one re-blocking block (128 frames)
+// plus the limiter's look-ahead (64). 192 frames at 48 kHz is 4.0 ms, which is 40000 in the
+// engine's 100 ns units (owner decision D10). A bypassed stage adds nothing.
+inline constexpr HNSTIME kStageLatency = 40000;
 
 enum class Slot : std::uint32_t { Lfx = 0, Gfx = 1, Sfx = 2, Mfx = 3, Efx = 4 };
 
@@ -56,6 +63,17 @@ struct Rtsession {
     std::uint32_t channels_in = 0;
     std::uint32_t channels_out = 0;
     std::uint32_t frames_per_block = 0;
+    // WP13: the M2 chain and the re-blocker that turns the engine's period into its
+    // 128-frame block. Sized in LockForProcess (the only place that may allocate), used in
+    // APOProcess, never re-sized there.
+    os::ProcessingChain chain;
+    Reblocker reblocker;
+    std::uint32_t sample_rate = 0;
+    std::uint32_t channel_mask = 0;
+    std::uint32_t capacity_frames = 0;  // the largest engine block this session was sized for
+    bool stage_active = false;          // the failure ladder's verdict for this lock
+    bool stage_running = false;         // the chain was run on the previous block
+    std::string hrir_set;               // lock-time only: "file" or "built-in (<why>)", logged
     bool spatial_enabled = false;
     bool eq_enabled = false;
     bool bypass = true;
@@ -104,7 +122,46 @@ public:
     // Windows 11 effects UI reads. This APO ships no effect packages, so the list is empty.
     STDMETHODIMP GetEffectsList(LPGUID* effects, UINT* count, HANDLE event) override;
 
+    // How many ChainApo objects this module still holds. DllCanUnloadNow answers from it, so a
+    // released APO cannot be kept alive by the factory object alone.
+    static long LiveInstances();
+
+    // Aggregation, both halves of the COM contract. audiodg passes an outer IUnknown and expects
+    // this object to be a proper inner: while `outer_` is set, every AddRef/Release on the
+    // interfaces below goes to the outer, and QueryInterface(IUnknown) hands the outer back.
+    // The nested class is the separate, non-delegating IUnknown the outer holds: it never
+    // forwards, it counts this instance alone, and it is the only pointer CreateInstance may
+    // return when riid is IID_IUnknown. One shared count breaks this: the outer frees itself
+    // while the engine still holds interfaces of ours, and the next call reads freed memory.
+    class NonDelegatingUnknown final : public IUnknown {
+    public:
+        explicit NonDelegatingUnknown(ChainApo* owner) noexcept : owner_(owner) {}
+        STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
+        STDMETHODIMP_(ULONG) AddRef() override;
+        STDMETHODIMP_(ULONG) Release() override;
+
+    private:
+        ChainApo* owner_;
+    };
+
+    // The two calls DllGetClassObject's CreateInstance makes on a fresh object.
+    void SetOuter(IUnknown* outer) noexcept { outer_ = outer; }
+    IUnknown* NonDelegating() noexcept { return &non_delegating_; }
+
+#ifdef LIBRESPATIAL_TEST_HOOKS
+    // Test DLL only (osapo_test). The shipped DLL is built without the macro, so no
+    // environment variable and no export can reach the RT path in a real install (R46).
+    void TestSetBypass(bool bypass) noexcept {
+        bypass_requested_.store(bypass, std::memory_order_relaxed);
+    }
+#endif
+
 private:
+    // The count the trace lines print: this object's own, plus which object it belongs to. When
+    // aggregated the interface count lives on the outer, so the lines say so instead of printing
+    // a number that no longer means anything.
+    long Refs() const;
+
     void FailOver() noexcept;
 
     // Child (displaced effect) lifecycle. Initialize creates and initialises it; LockForProcess
@@ -115,9 +172,16 @@ private:
     void ReleaseChildChain() noexcept;
     void ReleaseChildObject() noexcept;
 
-    // The local processing stage. M1 is bit-exact identity; M2 puts the spatial, EQ and
-    // limiter chain here. The tray bypass toggle is the only thing that gates it.
+    // The local processing stage: the M2 chain behind the fixed-latency re-blocker, or the
+    // identity stage when the ladder fell back. The tray bypass toggle is the only thing that
+    // gates it.
     static void ApplyLocalStage(Rtsession& session, float* buffer, UINT32 frames) noexcept;
+    // One 128-frame block of the chain, as the re-blocker calls it.
+    static void RunStageBlock(void* context, const float* const* in, float* const* out) noexcept;
+    // LockForProcess only: loads the set (or the built-in one) and prepares chain +
+    // re-blocker for the negotiated format. On false, why names the cause for the one line
+    // that is logged; the caller keeps the identity stage.
+    bool PrepareStage(Rtsession& session, std::string* why);
 
     // Config watcher: gives the tray a bypass toggle without touching the RT path.
     void StartWatcher();
@@ -132,13 +196,25 @@ private:
     bool child_inplace_ = false;  // from the child's registration properties, read in LockChild
     std::vector<BYTE> init_block_;        // the caller's init block, replayed to the child
     std::atomic<HNSTIME> child_latency_{0};
+    // What our stage adds while it is engaged and not bypassed; kStageLatency before the first
+    // lock (the nominal value the registration advertises), 0 after a fallback or a bypass.
+    std::atomic<HNSTIME> stage_latency_{kStageLatency};
     std::atomic<bool> bypass_requested_{false};
     std::atomic<unsigned long> process_blocks_{0};
+    // Frames conversions, counted for the same reason as the blocks: the RT thread never logs,
+    // and UnlockForProcess reports both so a live check sees the whole call pattern.
+    std::atomic<unsigned long> calc_in_calls_{0};
+    std::atomic<unsigned long> calc_out_calls_{0};
     std::wstring config_path_;
     unsigned long long config_stamp_ = 0;
     std::atomic<bool> watcher_stop_{false};
     std::thread watcher_;
+    // refs_ counts this instance alone: its own references while standalone, and the outer's
+    // control reference on the non-delegating IUnknown while aggregated. It is never touched by
+    // an interface AddRef/Release once outer_ is set - those go to the outer.
     std::atomic<long> refs_{1};
+    IUnknown* outer_ = nullptr;  // the engine's object, borrowed: it owns its own reference
+    NonDelegatingUnknown non_delegating_{this};
     bool locked_ = false;
 };
 

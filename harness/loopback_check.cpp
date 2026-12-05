@@ -199,8 +199,13 @@ int main(int argc, char** argv) {
                     mix->wBitsPerSample, mix->nChannels, mix->nSamplesPerSec);
 
         const REFERENCE_TIME duration = 200000;  // 20 ms
-        if (FAILED(render->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, duration, 0, mix, nullptr))) {
-            std::printf("loopback: render Initialize failed\n");
+        // The HRESULT is part of the evidence: a bare "failed" cannot tell an endpoint fault from a
+        // graph fault, and the live check has to name which one it saw.
+        const HRESULT init_hr =
+            render->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, duration, 0, mix, nullptr);
+        if (FAILED(init_hr)) {
+            std::printf("loopback: render Initialize failed hr=0x%08lx\n",
+                        static_cast<unsigned long>(init_hr));
             break;
         }
         if (FAILED(render->GetService(IID_PPV_ARGS(&render_client)))) {

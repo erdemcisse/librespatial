@@ -23,5 +23,31 @@ std::wstring ProgramDataRoot();
 // path never depends on either write succeeding.
 void LogLine(const wchar_t* format, ...);
 
+// One entry line and one exit line per method call, in that order, in the file LogLine writes.
+// audiodg leaves no traceback for a third-party APO, so after a crash the last ">" line on disk
+// is the call that never returned, and a matching "<" line proves the call did return. The exit
+// line carries the value the method returns (the HRESULT, or the count for AddRef/Release) and
+// the object's live count; a method with no counter leaves refs at -1, which prints as -1 rather
+// than a stale number from an earlier call.
+//
+// The destructor never dereferences the object it names: Release may have deleted that object a
+// moment earlier, so the address is carried by value and only printed.
+class ScopedTrace {
+public:
+    ScopedTrace(const wchar_t* method, const void* object);
+    ~ScopedTrace();
+    ScopedTrace(const ScopedTrace&) = delete;
+    ScopedTrace& operator=(const ScopedTrace&) = delete;
+
+    void SetHr(long hr) const;
+    void SetRefs(long refs) const;
+
+private:
+    const wchar_t* method_;
+    const void* object_;
+    mutable long hr_ = 0;
+    mutable long refs_ = -1;
+};
+
 }  // namespace detail
 }  // namespace librespatial
