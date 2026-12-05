@@ -601,6 +601,19 @@ Expect 'a folder only SYSTEM and administrators may read is not readable for LOC
 & icacls.exe $i7Folder /grant ('*' + $LocalServiceSid + ':(OI)(CI)(RX)') | Out-Null
 $i7Allowed = Get-ServiceFolderRead -Path $i7Folder
 Expect 'the installer grant gives the folder a read entry for LOCAL SERVICE' ([bool]$i7Allowed.Ok) 'True'
+# A deny entry for the service beats any allow entry, and a DLL that stopped inheriting the
+# folder's grant is unreadable even when the folder is: verify has to look at both.
+& icacls.exe $i7Folder /deny ('*' + $LocalServiceSid + ':(OI)(CI)(RX)') | Out-Null
+$i7DenyCheck = Get-ServiceFolderRead -Path $i7Folder
+Expect 'a deny entry for LOCAL SERVICE overrides its read grant' ([bool]$i7DenyCheck.Ok) 'False'
+& icacls.exe $i7Folder /remove:d ('*' + $LocalServiceSid) | Out-Null
+& icacls.exe $i7Dll /inheritance:r | Out-Null
+& icacls.exe $i7Dll /grant:r ('*S-1-5-18:F') ('*' + $i7UserSid + ':F') | Out-Null
+$i7FileCheck = Get-ServiceFolderRead -Path $i7Dll
+Expect 'a dll that does not inherit the folder grant is not readable for LOCAL SERVICE' ([bool]$i7FileCheck.Ok) 'False'
+& icacls.exe $i7Dll /reset | Out-Null
+$i7FileAllowed = Get-ServiceFolderRead -Path $i7Dll
+Expect 'a dll that inherits the folder grant is readable for LOCAL SERVICE' ([bool]$i7FileAllowed.Ok) 'True'
 $i7SavedKey = $ProductKey
 $i7RecordText = Format-OriginalRecord -SlotName 'MFX' -Displaced '{2222}' -BackupPath 'C:\ProgramData\LibreSpatial\backup\i7\1' -DllName $i5DllName -FxKey 'HKLM:\X\FxProperties'
 $i7Records = New-Object 'System.Collections.Specialized.OrderedDictionary'
@@ -1260,6 +1273,39 @@ Restore-ApplyProbeGlobals
 Expect 'the apo folder is byte-exact after a failure over a held dll' (Get-FolderAclSddl -Path $z5CaseD.Apo) $z5FolderD
 Remove-Item -LiteralPath $z5CaseD.FxKey -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $z5CaseD.Product -Recurse -Force -ErrorAction SilentlyContinue
+
+# 11d Restore runs as the MSI's RestoreApo custom action, which is Return="check": a throw there
+# rolls the uninstall back. Once the registry is restored, an ACL that cannot be put back
+# byte-exact has to be reported and the restore finished, and one bad path must not stop the
+# paths after it. Rollback (strict) restores every path too, then throws once naming the bad ones.
+$z7Root = Join-Path $sandboxRoot 'restore-lenient'
+[void][System.IO.Directory]::CreateDirectory($z7Root)
+$z7Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$z7Bad = Join-Path $z7Root 'bad.txt'
+[void][System.IO.File]::WriteAllText($z7Bad, 'b')
+$z7Good = Join-Path $z7Root 'good.txt'
+[void][System.IO.File]::WriteAllText($z7Good, 'g')
+$z7GoodSddl = Get-PathAclSddl -Path $z7Good
+$z7RootSddl = Get-PathAclSddl -Path $z7Root
+$z7Children = @(
+    [ordered]@{ Path = 'bad.txt'; Sddl = 'not a descriptor'; Directory = $false },
+    [ordered]@{ Path = 'good.txt'; Sddl = $z7GoodSddl; Directory = $false }
+)
+& icacls.exe $z7Good /grant ('*' + $z7Me + ':(R)') | Out-Null
+$z7Err = ''
+$z7Failures = @()
+try { $z7Failures = @(Restore-AclRecord -Path $z7Root -Sddl $z7RootSddl -Children $z7Children -Lenient) } catch { $z7Err = $_.Exception.Message }
+Expect 'a lenient ACL restore does not throw on a path it cannot restore' $z7Err ''
+Expect 'a lenient ACL restore reports the path it could not restore' (@($z7Failures).Count) 1
+Expect 'the lenient report names the path' ((@($z7Failures) -join ';') -like '*bad.txt*') 'True'
+Expect 'a lenient ACL restore still restores the paths after the failure' (Get-PathAclSddl -Path $z7Good) $z7GoodSddl
+& icacls.exe $z7Good /grant ('*' + $z7Me + ':(R)') | Out-Null
+$z7StrictErr = ''
+try { [void](Restore-AclRecord -Path $z7Root -Sddl $z7RootSddl -Children $z7Children) } catch { $z7StrictErr = $_.Exception.Message }
+Expect 'a strict ACL restore throws naming the path it could not restore' ($z7StrictErr -like '*bad.txt*') 'True'
+Expect 'a strict ACL restore still restores the other paths first' (Get-PathAclSddl -Path $z7Good) $z7GoodSddl
+$z7RestoreText = (Get-Command Invoke-RestoreOne).Definition
+Expect 'restore puts the ACL record back leniently' ($z7RestoreText -match 'Restore-AclRecord[^\r\n]*-Lenient') 'True'
 
 Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:Failures -gt 0) {
